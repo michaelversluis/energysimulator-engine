@@ -66,6 +66,17 @@ All cases count 2% wear and 2% interest per year. **Yes** means earned back in t
 **maybe** only in the expected case, **no** not in the expected case. These percentages are a choice,
 not a forecast; they are in `VERDICT` in `sim/engine.js`.
 
+### Worked example
+
+For the home in the code snippet above (3,500 kWh/yr, 4 kWp solar at 950 kWh/kWp, €0.30 import, €0.08 export, €600/kWh battery):
+
+- **Grid only:** €1,050/yr
+- **With solar:** €491/yr (33% self-sufficient)
+- **Best battery size (`2.5 kWh`, €1,500):** €340/yr — saves **€151/yr** (54% self-sufficient, 9.9 yr simple payback)
+- **Lifetime result after purchase, wear and interest:** **−€419** (cautious) · **+€206** (expected) · **+€632** (favourable) → **`maybe`**
+
+A `5 kWh` battery (€3,000) saves more per year (€252/yr, 67% self-sufficient), but leaves less over its life because doubling the size doubles the cost without doubling the saving.
+
 ## Known limits
 
 - One solar curve for mid-latitudes, scaled to your yield. No weather, roof direction or shading.

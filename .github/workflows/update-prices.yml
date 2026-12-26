@@ -1,0 +1,63 @@
+name: Update yearly wholesale prices
+
+on:
+  schedule:
+    # Runs automatically on 2 January each year for the previous calendar year
+    - cron: "0 6 2 1 *"
+  workflow_dispatch:
+    inputs:
+      year:
+        description: "Calendar year to fetch (defaults to previous year)"
+        required: false
+        default: ""
+      countries:
+        description: "Optional space-separated country codes (leave empty for all)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Resolve target year
+        id: target
+        run: |
+          YEAR="${{ inputs.year }}"
+          if [ -z "$YEAR" ]; then
+            YEAR=$(( $(date -u +%Y) - 1 ))
+          fi
+          echo "year=$YEAR" >> "$GITHUB_OUTPUT"
+      - name: Fetch wholesale prices
+        run: |
+          if [ -n "${{ inputs.countries }}" ]; then
+            node scripts/fetch-prices.mjs "${{ steps.target.outputs.year }}" ${{ inputs.countries }}
+          else
+            node scripts/fetch-prices.mjs "${{ steps.target.outputs.year }}"
+          fi
+      - name: Run tests
+        run: npm test
+      - name: Create pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "$(git status --porcelain data/prices)" ]; then
+            echo "No price changes."
+            exit 0
+          fi
+          YEAR="${{ steps.target.outputs.year }}"
+          BRANCH="data/prices-${YEAR}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add data/prices
+          git commit -m "data: update wholesale hourly prices for ${YEAR}"
+          git push -u origin "$BRANCH" --force
+          gh pr create --title "data: wholesale hourly prices for ${YEAR}" --body "Automated yearly price refresh via \`scripts/fetch-prices.mjs ${YEAR}\`. All tests passed." || true

@@ -9,7 +9,15 @@
 body{font:17px/1.5 system-ui,sans-serif;max-width:34rem;margin:0 auto;padding:24px 16px}
 label{display:block;margin-top:12px;font-weight:600}
 input{display:block;width:100%;box-sizing:border-box;font:inherit;padding:8px;margin-top:4px}
-output{display:block;margin-top:24px;padding:16px;border:1px solid;border-radius:8px}
+output{display:block;margin-top:24px;padding:16px;border:1px solid;border-left:5px solid;border-radius:10px}
+output[data-answer="yes"]{border-left-color:#2d6a4f}
+output[data-answer="maybe"]{border-left-color:#d49b1a}
+output[data-answer="no"]{border-left-color:#b8432f}
+.badge{display:inline-block;font-size:12px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;padding:3px 10px;border-radius:999px;margin-bottom:8px}
+output[data-answer="yes"] .badge{background:#2d6a4f;color:#fff}
+output[data-answer="maybe"] .badge{background:#e9b530;color:#111}
+output[data-answer="no"] .badge{background:#b8432f;color:#fff}
+.sub{margin:6px 0 0;opacity:.85;font-size:15px}
 </style>
 </head>
 <body>
@@ -22,19 +30,34 @@ output{display:block;margin-top:24px;padding:16px;border:1px solid;border-radius
   <label>Price you get per exported kWh<input name="export_price" type="number" step="0.01" value="0.08"></label>
   <label>Battery price per kWh, installed<input name="battery_cost_per_kwh" type="number" min="0" value="600"></label>
 </form>
-<output id="answer" for="form"></output>
+<output id="answer" for="form" aria-live="polite"></output>
 <script type="module">
 import { batteryVerdict } from "../sim/engine.js";
 
 const form = document.getElementById("form");
-const TEXT = { yes: "Yes, a battery probably pays off.", maybe: "It is close.", no: "No, a battery probably does not pay off." };
+const out = document.getElementById("answer");
+const TEXT = { yes: "Yes, a battery likely pays off.", maybe: "It is close.", no: "No, a battery probably does not pay off." };
+const fmt = (n) => (n < 0 ? "−" : "+") + Math.round(Math.abs(n)).toLocaleString("en-US");
 
 function update() {
   const input = Object.fromEntries([...new FormData(form)].map(([k, v]) => [k, Number(v)]));
   const v = batteryVerdict(input);
-  document.getElementById("answer").textContent = v.saving <= 0 ? TEXT.no
-    : `${TEXT[v.answer]} Best size: ${v.kwh} kWh, saving about ${Math.round(v.saving)} per year. `
-      + `Result over its life, after the purchase price: ${Math.round(v.low)} to ${Math.round(v.high)}.`;
+  out.dataset.answer = v.answer;
+  out.innerHTML = "";
+  const badge = document.createElement("span");
+  badge.className = "badge";
+  badge.textContent = v.answer;
+  const main = document.createElement("div");
+  main.style.fontWeight = "700";
+  main.textContent = v.saving <= 0
+    ? TEXT.no
+    : `${TEXT[v.answer]} Best size: ${v.kwh} kWh (saves about ${Math.round(v.saving)}/yr, ${v.paybackYears.toFixed(1)} yr simple payback).`;
+  const sub = document.createElement("p");
+  sub.className = "sub";
+  sub.textContent = v.saving <= 0
+    ? "With these prices a battery adds little or nothing."
+    : `Over 12–15 years after purchase (${Math.round(v.capex)}), wear and interest: ${fmt(v.low)} (cautious) · ${fmt(v.expected)} (expected) · ${fmt(v.high)} (favourable).`;
+  out.append(badge, main, sub);
 }
 form.addEventListener("input", update);
 form.addEventListener("submit", (e) => e.preventDefault());
