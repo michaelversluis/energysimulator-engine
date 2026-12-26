@@ -46,7 +46,8 @@ With a meter file:
 import { parseCsv, toYear } from "./sim/meter.js";
 ```
 
-Hourly prices: pass `tariff: "dynamic"` and `spot_prices`, the `hourly` list from `data/prices/<country>.json`.
+Hourly prices: pass `tariff: "dynamic"` and `spot_prices`, the `hourly` list from `data/prices/<country>.json`
+(shifted to match your `import_price` and `export_price` averages, keeping the real hourly pattern).
 
 ## How the answer works
 

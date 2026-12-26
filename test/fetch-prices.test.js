@@ -35,11 +35,11 @@ test("only openly licensed countries are fetched (no ES, no GB)", () => {
   assert.ok(!("ES" in SOURCES) && !("GB" in SOURCES));
 });
 
-test("every dynamic country has a full year with source, licence and credit", () => {
-  for (const cc of ["AU", "US"]) {
+test("every dynamic country has a full year with timezone, source, licence and credit", () => {
+  for (const cc of Object.keys(SOURCES)) {
     const d = JSON.parse(readFileSync(new URL(`../data/prices/${cc}.json`, import.meta.url)));
     assert.equal(d.hourly.length, 8760, cc);
-    assert.ok(d.source && d.license && d.credit && d.unit, cc);
+    assert.ok(d.timezone && d.source && d.license && d.credit && d.unit, cc);
     assert.ok(d.unit.startsWith(SOURCES[cc].currency + "/kWh"), cc);
   }
 });

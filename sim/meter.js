@@ -5,20 +5,33 @@
 import { STEPS_PER_DAY, DAYS } from "./engine.js";
 
 const STEPS = STEPS_PER_DAY * DAYS; // 35,040
+const MONTH_START_DAY = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+
+function validUtc(y, mo, d, h = 0, mi = 0, s = 0) {
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 24 || mi > 59 || s > 59) return NaN;
+  if (h === 24 && (mi !== 0 || s !== 0)) return NaN;
+  const t = Date.UTC(y, mo - 1, d, h, mi, s);
+  const dt = new Date(t);
+  if (h < 24 && (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d)) return NaN;
+  return t;
+}
 
 /** Parse a date-time string in the common export formats. Returns ms or NaN. */
-export function parseStamp(s) {
+export function parseStamp(s, { mdFirst = false } = {}) {
   s = String(s).trim().replace(/^"|"$/g, "");
   if (!s) return NaN;
   // ISO 8601 (with T or space, optional seconds and zone)
-  let m = s.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{1,2}):(\d{2})(?::(\d{2}))?/);
-  if (m) return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0));
-  // European: dd-mm-yyyy hh:mm or dd/mm/yyyy hh:mm or dd.mm.yyyy hh:mm
-  m = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})(?:[T ,]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
-  if (m) return Date.UTC(+m[3], +m[2] - 1, +m[1], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0));
-  // US: mm/dd/yyyy hh:mm (only when day > 12 is impossible to tell apart; we keep European first)
+  let m = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2}))?.*)?$/);
+  if (m) return validUtc(+m[1], +m[2], +m[3], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0));
+  // European (dd-mm-yyyy) or US (mm/dd/yyyy when mdFirst is true)
+  m = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})(?:[T ,]+(\d{1,2}):(\d{2})(?::(\d{2}))?.*)?$/);
+  if (m) {
+    const day = mdFirst ? +m[2] : +m[1];
+    const month = mdFirst ? +m[1] : +m[2];
+    return validUtc(+m[3], month, day, +(m[4] || 0), +(m[5] || 0), +(m[6] || 0));
+  }
   m = s.match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})/); // yyyymmddhhmm
-  if (m) return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]);
+  if (m) return validUtc(+m[1], +m[2], +m[3], +m[4], +m[5]);
   if (!/[-/:T.]/.test(s) || /^-?[\d.,]+$/.test(s)) return NaN; // bare numbers are not dates
   const t = Date.parse(s);
   return Number.isFinite(t) ? t : NaN;
@@ -35,11 +48,37 @@ function toNumber(s, decimalComma = false) {
   return Number.isFinite(n) ? n : NaN;
 }
 
+function splitCsvLine(line, d) {
+  const out = [];
+  let cur = "", inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') { cur += '"'; i++; }
+        else inQuotes = false;
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"' && !cur.trim()) {
+      cur = "";
+      inQuotes = true;
+    } else if (ch === d) {
+      out.push(cur);
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur);
+  return out;
+}
+
 function detectDelimiter(lines) {
   const cands = [",", ";", "\t", "|"];
   let best = ",", bestScore = -1;
   for (const d of cands) {
-    const counts = lines.slice(0, 20).map((l) => l.split(d).length);
+    const counts = lines.slice(0, 20).map((l) => splitCsvLine(l, d).length);
     const mode = counts.sort((a, b) => a - b)[Math.floor(counts.length / 2)];
     const score = mode > 1 ? mode * 10 - counts.filter((c) => c !== mode).length : -1;
     if (score > bestScore) { bestScore = score; best = d; }
@@ -63,14 +102,14 @@ function unitFactor(header) {
  */
 export function parseCsv(text) {
   const warnings = [];
-  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
   if (lines.length < 10) throw new Error("The file has fewer than 10 rows.");
   const d = detectDelimiter(lines);
-  const rows = lines.map((l) => l.split(d));
+  const rows = lines.map((l) => splitCsvLine(l, d));
   // header = first row with a non-numeric, non-date cell
   let headerIdx = -1;
   for (let i = 0; i < Math.min(5, rows.length); i++) {
-    if (rows[i].some((c) => Number.isNaN(toNumber(c, true)) && Number.isNaN(toNumber(c, false)) && Number.isNaN(parseStamp(c)))) { headerIdx = i; break; }
+    if (rows[i].some((c) => Number.isNaN(toNumber(c, true)) && Number.isNaN(toNumber(c, false)) && Number.isNaN(parseStamp(c)) && Number.isNaN(parseStamp(c, { mdFirst: true })))) { headerIdx = i; break; }
   }
   const header = headerIdx >= 0 ? rows[headerIdx].map((c) => c.trim().replace(/^"|"$/g, "")) : [];
   const body = rows.slice(headerIdx + 1).filter((r) => r.length >= 2);
@@ -81,10 +120,20 @@ export function parseCsv(text) {
   const ncol = Math.max(...body.slice(0, 50).map((r) => r.length));
   // time column: the one that parses as a date most often; a separate date+time pair is merged
   const sample = body.slice(0, 200), N = sample.length;
-  const stampScore = (ci) => sample.filter((r) => !Number.isNaN(parseStamp(r[ci] ?? ""))).length;
+  const stampScore = (ci) => sample.filter((r) => !Number.isNaN(parseStamp(r[ci] ?? "")) || !Number.isNaN(parseStamp(r[ci] ?? "", { mdFirst: true }))).length;
   let tCol = -1, tBest = 0;
   for (let ci = 0; ci < ncol; ci++) { const sc = stampScore(ci); if (sc > tBest) { tBest = sc; tCol = ci; } }
   if (tCol < 0 || tBest < N * 0.5) throw new Error("No date/time column found. Expected something like 2026-03-01 14:15 or 01-03-2026 14:15.");
+  // Detect US mm/dd/yyyy vs European dd/mm/yyyy across the full file (default European when ambiguous)
+  let aGt12 = 0, bGt12 = 0;
+  const stride = Math.max(1, Math.floor(body.length / 1000));
+  for (let i = 0; i < body.length; i += stride) {
+    const m = String(body[i][tCol] ?? "").trim().match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})\b/);
+    if (!m) continue;
+    if (+m[1] > 12) aGt12++;
+    if (+m[2] > 12) bGt12++;
+  }
+  const mdFirst = bGt12 > 0 && aGt12 === 0;
   // date-only column followed by a time column (e.g. "Datum;Tijd;kWh")
   let timeCol = -1;
   if (tCol + 1 < ncol) {
@@ -124,7 +173,7 @@ export function parseCsv(text) {
   function series(ci) {
     let pts = [];
     for (const r of body) {
-      const t = parseStamp(timeCol >= 0 ? `${r[tCol]} ${r[timeCol]}` : r[tCol]);
+      const t = parseStamp(timeCol >= 0 ? `${r[tCol]} ${r[timeCol]}` : r[tCol], { mdFirst });
       const v = num(r[ci]);
       if (Number.isNaN(t) || Number.isNaN(v)) continue;
       pts.push({ t, v });
@@ -139,10 +188,12 @@ export function parseCsv(text) {
     const iv = Math.round(gaps[Math.floor(gaps.length / 2)]);
     if (!(iv >= 1 && iv <= 1440)) throw new Error("Could not determine the reading interval.");
     if (!interval) interval = iv;
-    // cumulative meter readings? (never decreasing, rising over the file, large values)
+    // cumulative meter readings? (never decreasing, rising over the file, not a tiny interval ramp)
     let increasing = 0;
     for (let i = 1; i < pts.length; i++) if (pts[i].v >= pts[i - 1].v) increasing++;
-    const cumulative = increasing > (pts.length - 1) * 0.995 && pts[pts.length - 1].v - pts[0].v > 0 && pts[0].v > 50;
+    const span = pts[pts.length - 1].v - pts[0].v;
+    const cumulative = pts[0].v >= 0 && increasing > (pts.length - 1) * 0.995 && span > 0
+      && (pts[0].v > 50 || pts[pts.length - 1].v > 50 || (pts.length >= 96 && span > 1));
     const unit = unitFactor(header[ci]);
     let out = [];
     if (cumulative) {
@@ -200,20 +251,27 @@ export function toYear(readings, { key = "kwh", fillFrom = null } = {}) {
   const total = readings.reduce((a, r) => a + val(r), 0);
   const out = new Float64Array(STEPS);
   if (days >= 330) {
-    // place each reading into quarter-hour buckets of its own calendar year (day-of-year, 365 days; 29 Feb folded into 28 Feb)
-    const year = new Date(t0).getUTCFullYear();
-    const jan1 = Date.UTC(year, 0, 1);
+    // place each reading into quarter-hour buckets of a standard 365-day year
+    // (29 Feb folded into 28 Feb; overlapping years averaged per calendar slot)
+    const lastDate = new Int32Array(STEPS).fill(-2147483648);
+    const slotHits = new Uint16Array(STEPS);
     for (const r of readings) {
       const steps = Math.max(1, Math.round(r.dt / 15));
       const per = val(r) / steps;
       for (let s = 0; s < steps; s++) {
-        const ms = r.t + s * 15 * 60000 - jan1;
-        let idx = Math.floor(ms / (15 * 60000));
-        if (idx < 0) continue;
-        if (idx >= STEPS) idx -= STEPS; // readings past 31 Dec wrap to the start (two-year spans overlap)
-        if (idx >= 0 && idx < STEPS) out[idx] += per;
+        const ms = r.t + s * 15 * 60000;
+        const dt = new Date(ms);
+        const mo = dt.getUTCMonth();
+        const dom = mo === 1 && dt.getUTCDate() === 29 ? 28 : dt.getUTCDate();
+        const doy = MONTH_START_DAY[mo] + (dom - 1);
+        const q = dt.getUTCHours() * 4 + Math.floor(dt.getUTCMinutes() / 15);
+        const idx = doy * STEPS_PER_DAY + q;
+        const absDay = Math.floor(ms / 86400000);
+        if (lastDate[idx] !== absDay) { lastDate[idx] = absDay; slotHits[idx]++; }
+        out[idx] += per;
       }
     }
+    for (let i = 0; i < STEPS; i++) if (slotHits[i] > 1) out[i] /= slotHits[i];
     // fill small gaps (empty days) with the mean day
     const dayTot = [];
     for (let d = 0; d < DAYS; d++) { let s = 0; for (let i = 0; i < 96; i++) s += out[d * 96 + i]; dayTot.push(s); }

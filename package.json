@@ -4,13 +4,46 @@
   "type": "module",
   "description": "Is a home battery worth it? A full year of solar + battery in 15-minute steps, with your own prices or smart-meter data.",
   "license": "Apache-2.0",
+  "author": "Michael Versluis (W.V.E. B.V.)",
   "homepage": "https://energysimulator.eu",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/michaelversluis/energysimulator-engine.git"
+  },
+  "bugs": {
+    "url": "https://github.com/michaelversluis/energysimulator-engine/issues"
+  },
+  "keywords": [
+    "battery",
+    "solar",
+    "energy",
+    "simulation",
+    "smart-meter",
+    "pv",
+    "dynamic-tariff"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
   "exports": {
-    ".": "./sim/engine.js",
-    "./meter": "./sim/meter.js",
+    ".": {
+      "types": "./sim/engine.d.ts",
+      "default": "./sim/engine.js"
+    },
+    "./meter": {
+      "types": "./sim/meter.d.ts",
+      "default": "./sim/meter.js"
+    },
     "./prices/*": "./data/prices/*"
   },
-  "files": ["sim/engine.js", "sim/meter.js", "data/prices", "NOTICE"],
+  "files": [
+    "sim/engine.js",
+    "sim/engine.d.ts",
+    "sim/meter.js",
+    "sim/meter.d.ts",
+    "data/prices",
+    "NOTICE"
+  ],
   "scripts": {
     "test": "node --test sim/*.test.js test/*.test.js"
   }

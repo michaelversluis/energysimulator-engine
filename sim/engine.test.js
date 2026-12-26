@@ -206,3 +206,38 @@ test("verdict: the suggested size leaves the most of all sizes", () => {
   const v = batteryVerdict(p);
   for (const r of sweepBattery(p)) if (r.kwh) assert.ok(lifetimeValue(r.saving, r.kwh * 600) <= v.expected + 1e-9);
 });
+
+test("dynamic grid charging never inflates self-consumption or self-sufficiency", () => {
+  const spot = spotYear();
+  const noSolar = simulate({ ...base, pv_kwp: 0, tariff: "dynamic", spot_prices: spot, battery_kwh: 10 });
+  assert.ok(noSolar.battery.gridCharged > 500, "charges from grid");
+  assert.equal(noSolar.battery.selfConsumed, 0, "no solar means zero self-consumption");
+  assert.equal(noSolar.battery.selfConsumptionPct, 0);
+  assert.equal(noSolar.battery.selfSufficiencyPct, 0, "grid arbitrage is not self-sufficiency");
+
+  const smallSolar = simulate({ ...base, pv_kwp: 1, yield_kwh_per_kwp: 950, tariff: "dynamic", spot_prices: spot, battery_kwh: 10 });
+  assert.ok(smallSolar.battery.selfConsumptionPct <= 100, `selfConsumptionPct <= 100, got ${smallSolar.battery.selfConsumptionPct}`);
+  assert.ok(smallSolar.battery.selfSufficiencyPct <= 100, `selfSufficiencyPct <= 100, got ${smallSolar.battery.selfSufficiencyPct}`);
+  assert.ok(smallSolar.battery.selfConsumed <= smallSolar.pv.produced + 0.01, "selfConsumed cannot exceed solar produced");
+});
+
+test("dynamic: a single price spike hour does not pull the cheap threshold up", () => {
+  const spot = new Array(365 * 24).fill(0.1);
+  // Every day: 00–05 cheap (0.05), 18–19 normal peak (0.30), 19–20 extreme spike (13.00), 21–22 still pricey (1.20)
+  for (let d = 0; d < 365; d++) {
+    for (let h = 0; h < 6; h++) spot[d * 24 + h] = 0.05;
+    spot[d * 24 + 18] = 0.30;
+    spot[d * 24 + 19] = 13.00;
+    spot[d * 24 + 21] = 1.20;
+  }
+  const r = simulate({ ...base, pv_kwp: 0, tariff: "dynamic", spot_prices: spot, battery_kwh: 10 });
+  // Hour 21 (price ~1.20 + markup) must NOT be treated as cheap for grid charging
+  const h21Import = r.series.pvBat.importSeries.subarray(21 * 4, 22 * 4).reduce((a, b) => a + b, 0);
+  const h21Load = r.series.load.subarray(21 * 4, 22 * 4).reduce((a, b) => a + b, 0);
+  assert.ok(h21Import <= h21Load + 1e-6, `should not grid-charge at pricey hour 21: import ${h21Import} vs load ${h21Load}`);
+});
+
+test("verdict: non-finite inputs fail closed as no", () => {
+  const v = batteryVerdict({ ...HOME, consumption_kwh: NaN });
+  assert.equal(v.answer, "no");
+});

@@ -5,7 +5,7 @@
 // the visitor's own import/export prices are the source of truth, no
 // tax rules are baked in.
 //
-// Same module runs in the browser (index.html) and in node tests.
+// Same module runs in the browser (examples/index.html) and in node tests.
 
 export const STEPS_PER_DAY = 96;
 export const DAYS = 365;
@@ -198,13 +198,14 @@ export function dispatch(load, sun, batteryKwh, prices = null) {
   const maxEnergyPerStep = cap * BATTERY.powerFactorC * STEP_H;
   const eff = Math.sqrt(BATTERY.roundTrip);
 
-  let soc = minSoc;
-  let produced = 0, consumed = 0, direct = 0, charged = 0, discharged = 0, exported = 0, imported = 0;
+  let soc = minSoc, solarSoc = 0;
+  let produced = 0, consumed = 0, direct = 0, charged = 0, discharged = 0, solarDischarged = 0, exported = 0, imported = 0;
   let gridCharged = 0;
   // Time-varying prices: per day a cheap and an expensive threshold. In cheap steps the
   // battery keeps its charge (the grid is cheap) and may top up from the grid when the
   // day's spread pays for the round-trip loss; in other steps it covers the load.
   let low = -Infinity, arbitrage = false;
+  const dayBuf = prices && cap > 0 ? new Float64Array(STEPS_PER_DAY) : null;
   // Solar surplus still to come today, per step (the day-ahead prices and the solar forecast are
   // both known a day ahead). Grid charging leaves room for it, so free solar is never pushed out.
   const surplusRest = new Float64Array(prices && cap > 0 ? n : 0);
@@ -221,13 +222,17 @@ export function dispatch(load, sun, batteryKwh, prices = null) {
 
   for (let i = 0; i < n; i++) {
     if (prices && cap > 0 && i % STEPS_PER_DAY === 0) {
-      // Cheap = the lowest quarter of the day's price range; grid charging only when the
-      // day's peak, after round-trip losses, beats the cheapest price by the margin.
-      let min = Infinity, max = -Infinity;
-      for (let k = i; k < i + STEPS_PER_DAY; k++) { const v = prices.imp[k]; if (v < min) min = v; if (v > max) max = v; }
-      low = min + 0.25 * (max - min);
+      // Cheap = within the lowest quarter of both the day's price range and its sorted steps
+      // (so a single spike hour cannot pull the threshold up), and still profitable against the
+      // day's peak after round-trip losses and margin.
+      for (let k = 0; k < STEPS_PER_DAY; k++) dayBuf[k] = prices.imp[i + k];
+      dayBuf.sort();
+      const min = dayBuf[0], max = dayBuf[STEPS_PER_DAY - 1];
+      const q25 = dayBuf[Math.floor(STEPS_PER_DAY * 0.25) - 1];
       arbitrage = max * BATTERY.roundTrip - min > GRID_CHARGE_MARGIN;
-      if (!arbitrage) low = -Infinity; // flat day: behave like the flat model
+      low = arbitrage
+        ? Math.min(min + 0.25 * (max - min), q25, max * BATTERY.roundTrip - GRID_CHARGE_MARGIN)
+        : -Infinity; // flat day: behave like the flat model
     }
     const cheap = prices ? prices.imp[i] <= low : false;
     const l = load[i], p = sun[i];
@@ -244,6 +249,7 @@ export function dispatch(load, sun, batteryKwh, prices = null) {
       const take = Math.min(surplus, room, maxEnergyPerStep);
       if (take > 0) {
         soc += take * eff;
+        solarSoc += take * eff;
         charged += take;
         surplus -= take;
         stepCharged = take;
@@ -265,8 +271,13 @@ export function dispatch(load, sun, batteryKwh, prices = null) {
       const avail = (soc - minSoc) * eff;
       const give = Math.min(deficit, avail, maxEnergyPerStep);
       if (give > 0) {
-        soc -= give / eff;
+        const draw = give / eff;
+        const usable = soc - minSoc;
+        const solarFrac = usable > 0 ? Math.min(1, solarSoc / usable) : 0;
+        soc -= draw;
+        solarSoc = Math.max(0, solarSoc - draw * solarFrac);
         discharged += give;
+        solarDischarged += give * solarFrac;
         deficit -= give;
       }
     }
@@ -278,7 +289,7 @@ export function dispatch(load, sun, batteryKwh, prices = null) {
   }
   if (cap > 0) cycles = discharged / (cap * (1 - BATTERY.minSocPct / 100));
 
-  return { produced, consumed, direct, charged, discharged, exported, imported, gridCharged, cycles, importSeries, exportSeries, socSeries };
+  return { produced, consumed, direct, charged, discharged, solarDischarged, exported, imported, gridCharged, cycles, importSeries, exportSeries, socSeries };
 }
 
 function costOfSeries(r, prices) {
@@ -345,14 +356,14 @@ export function simulate(raw) {
       cost: costPvBat,
       saving: savingBat,
       savingTotal,
-      selfConsumed: pvBat.direct + pvBat.discharged,
+      selfConsumed: pvBat.direct + pvBat.solarDischarged,
       shifted: pvBat.discharged,
       gridCharged: pvBat.gridCharged,
       exported: pvBat.exported,
       imported: pvBat.imported,
       cycles: Math.round(pvBat.cycles),
-      selfConsumptionPct: pct(pvBat.direct + pvBat.charged, pvBat.produced),
-      selfSufficiencyPct: pct(pvBat.direct + pvBat.discharged, pvBat.consumed),
+      selfConsumptionPct: pct(pvBat.direct + pvBat.charged - pvBat.gridCharged, pvBat.produced),
+      selfSufficiencyPct: pct(pvBat.direct + pvBat.solarDischarged, pvBat.consumed),
       capex: batCapex,
       paybackYears: savingBat > 0 ? batCapex / savingBat : null,
       paybackTotalYears: savingTotal > 0 ? (pvCapex + batCapex) / savingTotal : null,
@@ -420,13 +431,17 @@ export function batteryVerdict(raw, rows = sweepBattery(raw)) {
   for (const r of rows) {
     if (!(r.kwh > 0)) continue;
     const value = lifetimeValue(r.saving, r.kwh * cost);
-    if (!best || value > best.expected) best = { ...r, capex: r.kwh * cost, expected: value };
+    if (!best || (Number.isFinite(value) && (!Number.isFinite(best.expected) || value > best.expected))) {
+      best = { ...r, capex: r.kwh * cost, expected: value };
+    }
   }
   if (!best) return null;
   const low = lifetimeValue(best.saving * (1 - VERDICT.swing), best.capex, VERDICT.cautiousYears);
   const high = lifetimeValue(best.saving * (1 + VERDICT.swing), best.capex);
-  // no saving at all is a plain no, also when the battery itself costs nothing
-  const answer = best.saving <= 0 || best.expected < 0 ? "no" : low >= 0 ? "yes" : "maybe";
+  // no saving at all (or non-finite input) is a plain no, also when the battery itself costs nothing
+  const answer = !Number.isFinite(best.saving) || !Number.isFinite(best.expected) || best.saving <= 0 || best.expected < 0
+    ? "no"
+    : Number.isFinite(low) && low >= 0 ? "yes" : "maybe";
   return { answer, kwh: best.kwh, saving: best.saving, capex: best.capex, paybackYears: best.paybackYears, low, expected: best.expected, high };
 }
 

@@ -1,0 +1,198 @@
+export const STEPS_PER_DAY: 96;
+export const DAYS: 365;
+export const GRID_CHARGE_MARGIN: number;
+
+export type ProfileName = "home" | "home_wfh" | "business";
+export type NetMeteringMode = "none" | "annual";
+export type TariffMode = "flat" | "daynight" | "dynamic";
+export type VerdictAnswer = "yes" | "maybe" | "no";
+
+export interface ProfileDefinition {
+  label: string;
+  eveningPeak: number;
+}
+
+export const PROFILES: Record<ProfileName, ProfileDefinition>;
+
+export interface SimulationInput {
+  consumption_kwh?: number;
+  profile?: ProfileName;
+  pv_kwp?: number;
+  yield_kwh_per_kwp?: number;
+  battery_kwh?: number;
+  import_price?: number;
+  export_price?: number;
+  net_metering?: NetMeteringMode;
+  tariff?: TariffMode;
+  night_price?: number;
+  night_from?: number;
+  night_to?: number;
+  spot_prices?: ArrayLike<number> | null;
+  pv_cost_per_kwp?: number;
+  battery_cost_per_kwh?: number;
+  currency?: string;
+  measured?: ArrayLike<number> | null;
+  measured_export?: ArrayLike<number> | null;
+}
+
+export interface ResolvedSimulationInput {
+  consumption_kwh: number;
+  profile: ProfileName;
+  pv_kwp: number;
+  yield_kwh_per_kwp: number;
+  battery_kwh: number;
+  import_price: number;
+  export_price: number;
+  net_metering: NetMeteringMode;
+  tariff: TariffMode;
+  night_price: number;
+  night_from: number;
+  night_to: number;
+  spot_prices: ArrayLike<number> | null;
+  pv_cost_per_kwp: number;
+  battery_cost_per_kwh: number;
+  currency: string;
+  measured?: ArrayLike<number> | null;
+  measured_export?: ArrayLike<number> | null;
+}
+
+export const DEFAULTS: ResolvedSimulationInput;
+
+export const BATTERY: {
+  minSocPct: number;
+  powerFactorC: number;
+  roundTrip: number;
+};
+
+export const VERDICT: {
+  years: number;
+  cautiousYears: number;
+  fade: number;
+  discount: number;
+  swing: number;
+};
+
+export interface StepPrices {
+  imp: Float64Array;
+  exp: Float64Array;
+}
+
+export interface YearSeries {
+  load: Float64Array;
+  sun: Float64Array;
+  measuredSun: Float64Array | null;
+}
+
+export interface DispatchResult {
+  produced: number;
+  consumed: number;
+  direct: number;
+  charged: number;
+  discharged: number;
+  solarDischarged: number;
+  exported: number;
+  imported: number;
+  gridCharged: number;
+  cycles: number;
+  importSeries: Float64Array;
+  exportSeries: Float64Array;
+  socSeries: Float32Array;
+}
+
+export interface SimulationResult {
+  input: ResolvedSimulationInput;
+  measuredSolar: boolean;
+  base: {
+    cost: number;
+    imported: number;
+    exported: number;
+  };
+  pv: {
+    cost: number;
+    saving: number;
+    produced: number;
+    selfConsumed: number;
+    exported: number;
+    imported: number;
+    selfConsumptionPct: number;
+    selfSufficiencyPct: number;
+    capex: number;
+    paybackYears: number | null;
+  };
+  battery: {
+    cost: number;
+    saving: number;
+    savingTotal: number;
+    selfConsumed: number;
+    shifted: number;
+    gridCharged: number;
+    exported: number;
+    imported: number;
+    cycles: number;
+    selfConsumptionPct: number;
+    selfSufficiencyPct: number;
+    capex: number;
+    paybackYears: number | null;
+    paybackTotalYears: number | null;
+  };
+  series: {
+    load: Float64Array;
+    sun: Float64Array;
+    pvBat: DispatchResult;
+    prices: StepPrices | null;
+  };
+}
+
+export interface DayView {
+  load: number[];
+  sun: number[];
+  imported: number[];
+  exported: number[];
+  soc: number[];
+}
+
+export interface SweepRow {
+  kwh: number;
+  saving: number;
+  savingTotal: number;
+  selfSufficiencyPct: number;
+  paybackYears: number | null;
+  cycles: number;
+}
+
+export interface BatteryVerdict {
+  answer: VerdictAnswer;
+  kwh: number;
+  saving: number;
+  capex: number;
+  paybackYears: number | null;
+  low: number;
+  expected: number;
+  high: number;
+}
+
+export interface MonthlyRow {
+  month: number;
+  direct: number;
+  battery: number;
+  imported: number;
+  exported: number;
+  consumed: number;
+  produced: number;
+}
+
+export function stepPrices(input: SimulationInput): StepPrices | null;
+export function solarShape(day: number, hour: number): number;
+export function buildYear(input: SimulationInput): YearSeries;
+export function dispatch(
+  load: ArrayLike<number>,
+  sun: ArrayLike<number>,
+  batteryKwh: number,
+  prices?: StepPrices | null,
+): DispatchResult;
+export function simulate(raw?: SimulationInput): SimulationResult;
+export function dayView(result: SimulationResult, day: number): DayView;
+export function sweepBattery(raw?: SimulationInput, sizes?: number[]): SweepRow[];
+export function lifetimeValue(saving: number, capex: number, years?: number): number;
+export function batteryVerdict(raw?: SimulationInput, rows?: SweepRow[]): BatteryVerdict | null;
+export function monthly(result: SimulationResult): MonthlyRow[];

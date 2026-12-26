@@ -143,3 +143,63 @@ test("export with less than a full year is left out, with a warning", () => {
   assert.equal(m.export, undefined);
   assert.ok(m.warnings.some((w) => /full year/.test(w)));
 });
+
+test("parseStamp rejects out-of-range dates and supports mdFirst for US dates", () => {
+  assert.ok(Number.isNaN(parseStamp("01/15/2025 14:00")), "month 15 must not overflow in European mode");
+  assert.equal(parseStamp("01/15/2025 14:00", { mdFirst: true }), Date.UTC(2025, 0, 15, 14, 0));
+  assert.ok(Number.isNaN(parseStamp("2025-02-30 12:00")), "impossible calendar date rejected");
+});
+
+test("US mm/dd/yyyy CSV is auto-detected across a full year", () => {
+  const rows = synthYear(60, Date.UTC(2025, 0, 1), 365);
+  const us = (ms) => { const d = new Date(ms); return `${pad(d.getUTCMonth() + 1)}/${pad(d.getUTCDate())}/${d.getUTCFullYear()} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`; };
+  const csv = "timestamp,consumption_kwh\n" + rows.map((r) => `${us(r.t)},${r.kwh.toFixed(4)}`).join("\n");
+  const m = importMeterCsv(csv);
+  assert.equal(m.mode, "full");
+  near(m.kwhYear, 3500, 5, "US full year total");
+});
+
+test("quoted CSV fields with decimal commas and UTF-8 BOM parse cleanly", () => {
+  const rows = synthYear(60, Date.UTC(2025, 0, 1), 30);
+  const csv = "\uFEFF\"timestamp\",\"consumption_kwh\"\n" + rows.map((r) => `"${iso(r.t)}","${r.kwh.toFixed(4).replace(".", ",")}"`).join("\n");
+  const p = parseCsv(csv);
+  assert.equal(p.readings.length, rows.length);
+  near(p.readings[0].kwh, rows[0].kwh, 0.001, "first reading preserves decimal comma");
+});
+
+test("multi-year CSV averages overlapping slots instead of doubling annual consumption", () => {
+  const lines = ["timestamp,consumption_kwh"];
+  for (let d = 0; d < 730; d++) {
+    const t0 = Date.UTC(2024, 0, 1) + d * 86400000;
+    for (let h = 0; h < 24; h++) lines.push(`${iso(t0 + h * 3600000)},0.400`);
+  }
+  const m = importMeterCsv(lines.join("\n"));
+  assert.equal(m.mode, "full");
+  near(m.kwhYear, 3504, 1, "2-year file yields 1-year total");
+});
+
+test("leap year (2024) folds 29 Feb into 28 Feb without doubling 1 Jan", () => {
+  const lines = ["timestamp,consumption_kwh"];
+  for (let d = 0; d < 366; d++) {
+    const t0 = Date.UTC(2024, 0, 1) + d * 86400000;
+    for (let h = 0; h < 24; h++) lines.push(`${iso(t0 + h * 3600000)},0.400`);
+  }
+  const m = importMeterCsv(lines.join("\n"));
+  const jan1 = m.load.subarray(0, 96).reduce((a, b) => a + b, 0);
+  const feb28 = m.load.subarray(58 * 96, 59 * 96).reduce((a, b) => a + b, 0);
+  near(jan1, 9.6, 0.01, "1 Jan not doubled by 31 Dec");
+  near(feb28, 9.6, 0.01, "28 Feb averaged with 29 Feb");
+  near(m.kwhYear, 3504, 1, "365-day annual total");
+});
+
+test("cumulative meter starting at 0 kWh is still detected as cumulative", () => {
+  const lines = ["timestamp,Import kWh"];
+  let acc = 0;
+  for (let d = 0; d < 30; d++) {
+    const t0 = Date.UTC(2025, 0, 1) + d * 86400000;
+    for (let h = 0; h < 24; h++) { acc += 0.4; lines.push(`${iso(t0 + h * 3600000)},${acc.toFixed(3)}`); }
+  }
+  const m = importMeterCsv(lines.join("\n"));
+  assert.ok(m.warnings.some((w) => /cumulative/i.test(w)));
+  near(m.kwhYear, 3504, 600, "annualised total stays realistic");
+});

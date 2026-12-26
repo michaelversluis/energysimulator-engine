@@ -17,6 +17,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 export const ZONES = {
   NL: "NL", DE: "DE-LU", BE: "BE", FR: "FR", AT: "AT", IT: "IT-North", CH: "CH", PL: "PL", // only zones that Energy-Charts publishes under CC BY 4.0 (not ES)
@@ -76,20 +77,6 @@ export function parseElexon(rows) {
     price.push(r.price);
   }
   return { unix_seconds, price };
-}
-
-async function elexon(year) {
-  const out = [];
-  // The endpoint returns at most 7 days per request; one request per week, short pause.
-  for (let t = Date.UTC(year, 0, 1); t < Date.UTC(year + 1, 0, 1); t += 7 * 86_400_000) {
-    const from = new Date(t).toISOString().slice(0, 16) + "Z";
-    const to = new Date(Math.min(t + 7 * 86_400_000, Date.UTC(year + 1, 0, 1))).toISOString().slice(0, 16) + "Z";
-    const url = `https://data.elexon.co.uk/bmrs/api/v1/balancing/pricing/market-index?from=${from}&to=${to}&dataProviders=APXMIDP&format=json`;
-    const text = await getWithRetry(url, { label: `GB ${from}`, ok: (b) => b.includes('"data"'), baseWait: 10_000 });
-    out.push(parseElexon(JSON.parse(text).data));
-    await sleep(1_000);
-  }
-  return out;
 }
 
 // ---- AEMO (Australia, NEM) -------------------------------------------------------------
@@ -186,7 +173,7 @@ const EC = {
   credit: () => "Energy-Charts (Fraunhofer ISE), CC BY 4.0",
   utcOffset: 1, currency: "EUR", kind: "day-ahead",
 };
-// GB (Elexon Market Index Data, elexon() below) is deliberately not listed: the BMRS open licence
+// GB (Elexon Market Index Data) is deliberately not listed: the BMRS open licence
 // excludes third-party rights, and the market index comes from EPEX SPOT / Nord Pool.
 export const SOURCES = {
   ...Object.fromEntries(Object.entries(ZONES).map(([cc, zone]) => [cc, { ...EC, zone, fetch: (y) => energyCharts(zone, y) }])),
@@ -272,4 +259,4 @@ async function main() {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) main();
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
