@@ -27,6 +27,8 @@ To open the example, run `python3 -m http.server` in this folder and go to
 
 ## Use in code
 
+Install directly from GitHub (`npm install github:michaelversluis/energysimulator-engine`), or import `sim/engine.js` directly:
+
 ```js
 import { batteryVerdict, simulate } from "./sim/engine.js";
 
@@ -48,6 +50,7 @@ import { parseCsv, toYear } from "./sim/meter.js";
 
 Hourly prices: pass `tariff: "dynamic"` and `spot_prices`, the `hourly` list from `data/prices/<country>.json`
 (shifted to match your `import_price` and `export_price` averages, keeping the real hourly pattern).
+For southern-hemisphere countries (Australia, New Zealand, South Africa), pass `hemisphere: "south"`.
 
 ## How the answer works
 

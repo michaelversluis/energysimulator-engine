@@ -6,6 +6,7 @@ export type ProfileName = "home" | "home_wfh" | "business";
 export type NetMeteringMode = "none" | "annual";
 export type TariffMode = "flat" | "daynight" | "dynamic";
 export type VerdictAnswer = "yes" | "maybe" | "no";
+export type Hemisphere = "north" | "south";
 
 export interface ProfileDefinition {
   label: string;
@@ -31,6 +32,7 @@ export interface SimulationInput {
   pv_cost_per_kwp?: number;
   battery_cost_per_kwh?: number;
   currency?: string;
+  hemisphere?: Hemisphere;
   measured?: ArrayLike<number> | null;
   measured_export?: ArrayLike<number> | null;
 }
@@ -52,6 +54,7 @@ export interface ResolvedSimulationInput {
   pv_cost_per_kwp: number;
   battery_cost_per_kwh: number;
   currency: string;
+  hemisphere: Hemisphere;
   measured?: ArrayLike<number> | null;
   measured_export?: ArrayLike<number> | null;
 }
@@ -182,7 +185,7 @@ export interface MonthlyRow {
 }
 
 export function stepPrices(input: SimulationInput): StepPrices | null;
-export function solarShape(day: number, hour: number): number;
+export function solarShape(day: number, hour: number, hemisphere?: Hemisphere): number;
 export function buildYear(input: SimulationInput): YearSeries;
 export function dispatch(
   load: ArrayLike<number>,

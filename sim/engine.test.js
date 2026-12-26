@@ -241,3 +241,13 @@ test("verdict: non-finite inputs fail closed as no", () => {
   const v = batteryVerdict({ ...HOME, consumption_kwh: NaN });
   assert.equal(v.answer, "no");
 });
+
+test("southern hemisphere shifts solar and consumption seasons by half a year", () => {
+  const { load, sun } = buildYear({ consumption_kwh: 3500, profile: "home", pv_kwp: 4, yield_kwh_per_kwp: 1000, hemisphere: "south" });
+  near(load.reduce((a, b) => a + b, 0), 3500, 0.01, "south consumption total");
+  near(sun.reduce((a, b) => a + b, 0), 4000, 0.01, "south solar total");
+  const daySum = (arr, d) => arr.subarray(d * 96, d * 96 + 96).reduce((a, b) => a + b, 0);
+  // December (day 355) is mid-summer in the southern hemisphere; June (day 172) is mid-winter
+  assert.ok(daySum(sun, 355) > 3 * daySum(sun, 172), "southern summer (Dec) ≫ winter (Jun)");
+  assert.ok(daySum(load, 172) > daySum(load, 355), "southern winter (Jun) uses more electricity than summer (Dec)");
+});

@@ -34,6 +34,7 @@ export const DEFAULTS = {
   pv_cost_per_kwp: 1100,
   battery_cost_per_kwh: 600,
   currency: "€",
+  hemisphere: "north", // 'north' | 'south' (shifts seasons by half a year for AU/NZ/ZA)
 };
 
 export const BATTERY = {
@@ -112,28 +113,33 @@ function hourWeight(profile, hour) {
   return HOME_SHAPE[hour] * (0.6 + 0.4 * p.eveningPeak) + DAYTIME_SHAPE[hour] * (1 - p.eveningPeak);
 }
 
+const seasonDay = (day, hemisphere) => (hemisphere === "south" ? (day + DAYS / 2) % DAYS : day);
+
 // Season factor for consumption: more in winter (lighting, heating aux), less in summer.
-function consumptionSeason(day) {
-  return 1 + 0.15 * Math.cos((2 * Math.PI * (day - 10)) / DAYS);
+function consumptionSeason(day, hemisphere = "north") {
+  const d = seasonDay(day, hemisphere);
+  return 1 + 0.15 * Math.cos((2 * Math.PI * (d - 10)) / DAYS);
 }
 
 // Solar: day length and peak scale with the season (mid-latitude shape).
-function solarSeason(day) {
-  // 0.35 in mid-winter, 1.0 in mid-summer (day 172).
-  return 0.675 + 0.325 * Math.cos((2 * Math.PI * (day - 172)) / DAYS);
+function solarSeason(day, hemisphere = "north") {
+  // 0.35 in mid-winter, 1.0 in mid-summer (day 172 in north, day 355 in south).
+  const d = seasonDay(day, hemisphere);
+  return 0.675 + 0.325 * Math.cos((2 * Math.PI * (d - 172)) / DAYS);
 }
-function dayLengthHours(day) {
-  return 11.5 + 4.5 * Math.cos((2 * Math.PI * (day - 172)) / DAYS); // 7 h … 16 h
+function dayLengthHours(day, hemisphere = "north") {
+  const d = seasonDay(day, hemisphere);
+  return 11.5 + 4.5 * Math.cos((2 * Math.PI * (d - 172)) / DAYS); // 7 h … 16 h
 }
 
 /** Relative solar output (0..1) at a given day/hour, before scaling. */
-export function solarShape(day, hour) {
-  const len = dayLengthHours(day);
+export function solarShape(day, hour, hemisphere = "north") {
+  const len = dayLengthHours(day, hemisphere);
   const rise = 12 - len / 2;
   const set = 12 + len / 2;
   if (hour <= rise || hour >= set) return 0;
   const x = (hour - rise) / len; // 0..1
-  return Math.pow(Math.sin(Math.PI * x), 1.6) * solarSeason(day);
+  return Math.pow(Math.sin(Math.PI * x), 1.6) * solarSeason(day, hemisphere);
 }
 
 /** Build the year as arrays of kWh per 15-minute step. */
@@ -147,7 +153,7 @@ export function buildYear(input) {
   for (let d = 0; d < DAYS; d++) {
     const weekday = (d + 3) % 7; // day 0 = a Thursday; 5,6 = weekend
     const weekendFactor = input.profile === "business" ? (weekday >= 5 ? 0.25 : 1) : weekday >= 5 ? 1.08 : 0.97;
-    const season = consumptionSeason(d);
+    const season = consumptionSeason(d, input.hemisphere);
     for (let s = 0; s < STEPS_PER_DAY; s++) {
       const hour = Math.floor(s / 4);
       const w = hourWeight(input.profile, hour) * season * weekendFactor;
@@ -165,7 +171,7 @@ export function buildYear(input) {
   for (let d = 0; d < DAYS; d++) {
     for (let s = 0; s < STEPS_PER_DAY; s++) {
       const hour = s / 4 + 0.125;
-      const w = solarShape(d, hour);
+      const w = solarShape(d, hour, input.hemisphere);
       sun[d * STEPS_PER_DAY + s] = w;
       sunSum += w;
     }
