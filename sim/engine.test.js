@@ -251,3 +251,42 @@ test("southern hemisphere shifts solar and consumption seasons by half a year", 
   assert.ok(daySum(sun, 355) > 3 * daySum(sun, 172), "southern summer (Dec) ≫ winter (Jun)");
   assert.ok(daySum(load, 172) > daySum(load, 355), "southern winter (Jun) uses more electricity than summer (Dec)");
 });
+
+test("extra appliances add exact annual totals with realistic seasonal and daily shapes", () => {
+  const { load } = buildYear({
+    consumption_kwh: 3500, profile: "home", pv_kwp: 4, yield_kwh_per_kwp: 1000,
+    heat_pump_kwh: 3500, ev_kwh: 2500, ev_charging: "evening", boiler_kwh: 1500, boiler_mode: "solar", ac_kwh: 500, other_kwh: 500, other_pattern: "constant",
+  });
+  near(load.reduce((a, b) => a + b, 0), 12000, 0.01, "base + all appliances sum");
+
+  // Heat pump is heavily winter-weighted (~5x+ more in mid-January than mid-July)
+  const hp = buildYear({ consumption_kwh: 0, pv_kwp: 0, yield_kwh_per_kwp: 1000, heat_pump_kwh: 3500 }).load;
+  const daySum = (arr, d) => arr.subarray(d * 96, d * 96 + 96).reduce((a, b) => a + b, 0);
+  assert.ok(daySum(hp, 15) > 5 * daySum(hp, 195), "heat pump peaks strongly in winter");
+
+  // AC is summer-weighted (zero in mid-winter, high in late July) — and flipped in southern hemisphere
+  const acNorth = buildYear({ consumption_kwh: 0, pv_kwp: 0, yield_kwh_per_kwp: 1000, ac_kwh: 500 }).load;
+  assert.equal(daySum(acNorth, 15), 0, "no AC in northern winter");
+  assert.ok(daySum(acNorth, 205) > 3, "AC runs in northern summer");
+  const acSouth = buildYear({ consumption_kwh: 0, pv_kwp: 0, yield_kwh_per_kwp: 1000, ac_kwh: 500, hemisphere: "south" }).load;
+  assert.equal(daySum(acSouth, 205), 0, "no AC in southern winter");
+  assert.ok(daySum(acSouth, 20) > 3, "AC runs in southern summer");
+});
+
+test("solar boiler and daytime EV raise direct solar self-consumption compared to evening/standard", () => {
+  const common = { consumption_kwh: 3500, pv_kwp: 5, yield_kwh_per_kwp: 950, battery_kwh: 0, import_price: 0.30, export_price: 0.08 };
+  const boilerStd = simulate({ ...common, boiler_kwh: 1500, boiler_mode: "standard" });
+  const boilerSun = simulate({ ...common, boiler_kwh: 1500, boiler_mode: "solar" });
+  assert.ok(boilerSun.pv.selfConsumed > boilerStd.pv.selfConsumed + 300, "midday solar boiler absorbs much more direct solar");
+  assert.ok(boilerSun.pv.cost < boilerStd.pv.cost, "midday solar boiler lowers electricity bill");
+
+  const evEve = simulate({ ...common, ev_kwh: 2500, ev_charging: "evening" });
+  const evDay = simulate({ ...common, ev_kwh: 2500, ev_charging: "daytime" });
+  assert.ok(evDay.pv.selfConsumed > evEve.pv.selfConsumed + 500, "daytime EV charging absorbs much more direct solar");
+});
+
+test("extra appliances can be layered on top of measured smart-meter load", () => {
+  const measured = new Float64Array(DAYS * STEPS_PER_DAY).fill(0.1); // 3,504 kWh/yr
+  const r = simulate({ consumption_kwh: 1, measured, heat_pump_kwh: 3000, pv_kwp: 4, battery_kwh: 5 });
+  near(r.series.pvBat.consumed, 3504 + 3000, 0.1, "measured + added heat pump");
+});

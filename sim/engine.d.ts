@@ -7,6 +7,17 @@ export type NetMeteringMode = "none" | "annual";
 export type TariffMode = "flat" | "daynight" | "dynamic";
 export type VerdictAnswer = "yes" | "maybe" | "no";
 export type Hemisphere = "north" | "south";
+export type EvChargingMode = "evening" | "night" | "daytime";
+export type BoilerMode = "standard" | "solar" | "night";
+export type OtherLoadPattern = "constant" | "daytime" | "evening" | "summer" | "winter";
+
+export const APPLIANCE_PRESETS: {
+  heat_pump_kwh: number;
+  ev_kwh: number;
+  boiler_kwh: number;
+  ac_kwh: number;
+  other_kwh: number;
+};
 
 export interface ProfileDefinition {
   label: string;
@@ -33,6 +44,14 @@ export interface SimulationInput {
   battery_cost_per_kwh?: number;
   currency?: string;
   hemisphere?: Hemisphere;
+  heat_pump_kwh?: number;
+  ev_kwh?: number;
+  ev_charging?: EvChargingMode;
+  boiler_kwh?: number;
+  boiler_mode?: BoilerMode;
+  ac_kwh?: number;
+  other_kwh?: number;
+  other_pattern?: OtherLoadPattern;
   measured?: ArrayLike<number> | null;
   measured_export?: ArrayLike<number> | null;
 }
@@ -55,6 +74,14 @@ export interface ResolvedSimulationInput {
   battery_cost_per_kwh: number;
   currency: string;
   hemisphere: Hemisphere;
+  heat_pump_kwh: number;
+  ev_kwh: number;
+  ev_charging: EvChargingMode;
+  boiler_kwh: number;
+  boiler_mode: BoilerMode;
+  ac_kwh: number;
+  other_kwh: number;
+  other_pattern: OtherLoadPattern;
   measured?: ArrayLike<number> | null;
   measured_export?: ArrayLike<number> | null;
 }

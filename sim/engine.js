@@ -35,6 +35,22 @@ export const DEFAULTS = {
   battery_cost_per_kwh: 600,
   currency: "€",
   hemisphere: "north", // 'north' | 'south' (shifts seasons by half a year for AU/NZ/ZA)
+  heat_pump_kwh: 0, // annual heat-pump electricity (winter-heavy heating + small summer hot-water base)
+  ev_kwh: 0, // annual EV home charging electricity
+  ev_charging: "evening", // 'evening' | 'night' | 'daytime'
+  boiler_kwh: 0, // annual electric / heat-pump water boiler electricity
+  boiler_mode: "standard", // 'standard' | 'solar' | 'night'
+  ac_kwh: 0, // annual air-conditioning / cooling electricity (summer afternoon peak)
+  other_kwh: 0, // any other extra load (pool pump, spa, induction, home server, ...)
+  other_pattern: "constant", // 'constant' | 'daytime' | 'evening' | 'summer' | 'winter'
+};
+
+export const APPLIANCE_PRESETS = {
+  heat_pump_kwh: 3500,
+  ev_kwh: 2500,
+  boiler_kwh: 1500,
+  ac_kwh: 500,
+  other_kwh: 500,
 };
 
 export const BATTERY = {
@@ -113,12 +129,70 @@ function hourWeight(profile, hour) {
   return HOME_SHAPE[hour] * (0.6 + 0.4 * p.eveningPeak) + DAYTIME_SHAPE[hour] * (1 - p.eveningPeak);
 }
 
+// Extra appliance hourly shapes (24 values each).
+const HEAT_PUMP_SHAPE = [
+  0.95, 0.95, 0.95, 1.0, 1.05, 1.15, 1.25, 1.2, 1.05, 0.9, 0.8, 0.75,
+  0.75, 0.75, 0.8, 0.85, 0.95, 1.1, 1.15, 1.15, 1.1, 1.05, 1.0, 0.95,
+];
+const EV_SHAPES = {
+  evening: [0.1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.2, 1.2, 2.6, 3.0, 2.8, 2.0, 1.2, 0.4],
+  night: [2.4, 3.0, 3.0, 3.0, 2.6, 1.5, 0.2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.2, 1.2],
+  daytime: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0.3, 1.6, 2.8, 3.2, 3.2, 2.6, 1.6, 0.5, 0.1, 0, 0, 0, 0, 0, 0],
+};
+const BOILER_SHAPES = {
+  standard: [0.2, 0.2, 0.2, 0.2, 0.2, 0.3, 1.0, 2.2, 2.0, 1.0, 0.5, 0.4, 0.4, 0.4, 0.4, 0.5, 0.7, 1.2, 1.8, 2.2, 1.8, 1.2, 0.6, 0.3],
+  solar: [0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.1, 0.6, 2.5, 3.0, 3.0, 2.2, 0.8, 0.15, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05],
+  night: [0.2, 2.6, 3.0, 3.0, 2.4, 0.4, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.1],
+};
+const AC_SHAPE = [
+  0.1, 0.05, 0.05, 0, 0, 0, 0, 0, 0.05, 0.15, 0.4, 0.8,
+  1.4, 2.0, 2.4, 2.6, 2.5, 2.2, 1.8, 1.4, 1.0, 0.6, 0.3, 0.15,
+];
+const CONSTANT_SHAPE = new Array(24).fill(1);
+
 const seasonDay = (day, hemisphere) => (hemisphere === "south" ? (day + DAYS / 2) % DAYS : day);
 
 // Season factor for consumption: more in winter (lighting, heating aux), less in summer.
 function consumptionSeason(day, hemisphere = "north") {
   const d = seasonDay(day, hemisphere);
   return 1 + 0.15 * Math.cos((2 * Math.PI * (d - 10)) / DAYS);
+}
+// Heat pump: ~82% in heating season (Oct–Mar), small domestic hot-water baseline in summer.
+function heatPumpSeason(day, hemisphere = "north") {
+  const d = seasonDay(day, hemisphere);
+  return Math.pow(Math.max(0, Math.cos((2 * Math.PI * (d - 15)) / DAYS) + 0.15), 1.6) + 0.15;
+}
+// Mild winter lift (~10%) for EV cold-weather consumption and colder incoming tap water for boilers.
+function mildWinterSeason(day, hemisphere = "north") {
+  const d = seasonDay(day, hemisphere);
+  return 1 + 0.1 * Math.cos((2 * Math.PI * (d - 15)) / DAYS);
+}
+// Air conditioning / summer cooling: peaks late July (late Jan in south), near zero in winter.
+function summerSeason(day, hemisphere = "north") {
+  const d = seasonDay(day, hemisphere);
+  return Math.pow(Math.max(0, Math.cos((2 * Math.PI * (d - 205)) / DAYS) - 0.15), 1.6);
+}
+const flatSeason = () => 1;
+
+function addApplianceLoad(target, annualKwh, hourlyShape, seasonFn, hemisphere) {
+  if (!(annualKwh > 0)) return;
+  const dayWeights = new Float64Array(DAYS);
+  let daySum = 0;
+  for (let d = 0; d < DAYS; d++) {
+    const w = seasonFn(d, hemisphere);
+    dayWeights[d] = w;
+    daySum += w;
+  }
+  let hourSum = 0;
+  for (let h = 0; h < 24; h++) hourSum += hourlyShape[h] * 4;
+  const totalWeight = daySum * hourSum;
+  if (!(totalWeight > 0)) return;
+  const scale = annualKwh / totalWeight;
+  for (let d = 0; d < DAYS; d++) {
+    const ds = dayWeights[d] * scale;
+    const baseIdx = d * STEPS_PER_DAY;
+    for (let s = 0; s < STEPS_PER_DAY; s++) target[baseIdx + s] += hourlyShape[s >> 2] * ds;
+  }
 }
 
 // Solar: day length and peak scale with the season (mid-latitude shape).
@@ -163,8 +237,22 @@ export function buildYear(input) {
   }
   const loadScale = loadSum > 0 ? input.consumption_kwh / loadSum : 0;
   for (let i = 0; i < n; i++) load[i] *= loadScale;
-  // measured load (from a smart-meter file) replaces the standard profile
+  // measured load (from a smart-meter file) replaces the standard base profile
   if (input.measured && input.measured.length === n) { for (let i = 0; i < n; i++) load[i] = input.measured[i]; }
+
+  // Extra appliances (heat pump, EV, electric boiler, AC, other) are added on top with their own
+  // seasonal and time-of-day curves. Defaults are 0 so existing scenarios stay unchanged.
+  const hemi = input.hemisphere || "north";
+  addApplianceLoad(load, input.heat_pump_kwh, HEAT_PUMP_SHAPE, heatPumpSeason, hemi);
+  addApplianceLoad(load, input.ev_kwh, EV_SHAPES[input.ev_charging] || EV_SHAPES.evening, mildWinterSeason, hemi);
+  addApplianceLoad(load, input.boiler_kwh, BOILER_SHAPES[input.boiler_mode] || BOILER_SHAPES.standard, mildWinterSeason, hemi);
+  addApplianceLoad(load, input.ac_kwh, AC_SHAPE, summerSeason, hemi);
+  if (input.other_kwh > 0) {
+    const pat = input.other_pattern || "constant";
+    const shape = pat === "daytime" ? EV_SHAPES.daytime : pat === "evening" ? EV_SHAPES.evening : pat === "summer" ? AC_SHAPE : CONSTANT_SHAPE;
+    const seas = pat === "summer" ? summerSeason : pat === "winter" ? heatPumpSeason : flatSeason;
+    addApplianceLoad(load, input.other_kwh, shape, seas, hemi);
+  }
 
   // Solar: shape normalised to kWp × yield per year.
   let sunSum = 0;

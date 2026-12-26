@@ -4,7 +4,7 @@ Is a home battery worth it? This engine answers that with a full year of 15-minu
 your use, your roof, your prices. It is the engine behind [energysimulator.eu](https://energysimulator.eu).
 
 - Plain JavaScript modules. No dependencies, no network calls, works in browsers and in Node.
-- Works with a yearly total or with a smart-meter CSV.
+- Works with a yearly total or with a smart-meter CSV, plus optional heat pump, EV, electric boiler, AC or other extra loads.
 - One price, day/night prices or hourly prices.
 - Says "no" when a battery does not earn itself back.
 
@@ -52,6 +52,13 @@ Hourly prices: pass `tariff: "dynamic"` and `spot_prices`, the `hourly` list fro
 (shifted to match your `import_price` and `export_price` averages, keeping the real hourly pattern).
 For southern-hemisphere countries (Australia, New Zealand, South Africa), pass `hemisphere: "south"`.
 
+Extra appliances (each defaults to `0` and is added on top of `consumption_kwh` or `measured` with its own seasonal and hourly curve):
+- `heat_pump_kwh` — winter-heavy heating curve (+ small summer hot-water base)
+- `ev_kwh`, `ev_charging`: `"evening"` | `"night"` | `"daytime"`
+- `boiler_kwh`, `boiler_mode`: `"standard"` | `"solar"` (midday timer) | `"night"`
+- `ac_kwh` — summer afternoon cooling curve
+- `other_kwh`, `other_pattern`: `"constant"` | `"daytime"` | `"evening"` | `"summer"` | `"winter"` (pool pump, spa, induction, home server, ...)
+
 ## How the answer works
 
 The engine picks the battery size that leaves the most over its life: savings minus purchase price.
@@ -82,7 +89,7 @@ A `5 kWh` battery (€3,000) saves more per year (€252/yr, 67% self-sufficient
 - One solar curve for mid-latitudes, scaled to your yield. No weather, roof direction or shading.
 - 90% round-trip efficiency and 0.5C power for every battery.
 - Every battery size costs the same per kWh.
-- No taxes, subsidies, electric cars, heat pumps or grid services.
+- No taxes, subsidies, smart EV/heat-pump steering or grid services (imbalance trading).
 - The results have not yet been checked against measured homes.
 
 The full list is at [energysimulator.eu/assumptions](https://energysimulator.eu/assumptions).
