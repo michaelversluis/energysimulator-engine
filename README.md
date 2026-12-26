@@ -52,11 +52,11 @@ Hourly prices: pass `tariff: "dynamic"` and `spot_prices`, the `hourly` list fro
 (shifted to match your `import_price` and `export_price` averages, keeping the real hourly pattern).
 For southern-hemisphere countries (Australia, New Zealand, South Africa), pass `hemisphere: "south"`.
 
-Extra appliances (each defaults to `0` and is added on top of `consumption_kwh` or `measured` with its own seasonal and hourly curve):
-- `heat_pump_kwh` — winter-heavy heating curve (+ small summer hot-water base)
-- `ev_kwh`, `ev_charging`: `"evening"` | `"night"` | `"daytime"`
-- `boiler_kwh`, `boiler_mode`: `"standard"` | `"solar"` (midday timer) | `"night"`
-- `ac_kwh` — summer afternoon cooling curve
+Extra appliances (each defaults to `0` and is added on top of `consumption_kwh` or `measured` with realistic weather, power and surplus physics):
+- `heat_pump_kwh`, `heat_pump_type`: `"all_electric"` (degree-day & temperature-dependent COP with winter cold snaps + hot-water base) | `"smart"` (shifts 35% thermal buffer + hot water to midday solar or cheapest dynamic hours) | `"hybrid"` (gas boiler takes over below ~2 °C)
+- `ev_kwh`, `ev_charging`: `"evening"` | `"night"` | `"daytime"` (real PV-surplus wallbox with grid top-up) | `"smart"` (cheapest dynamic hours or PV surplus), `ev_power_kw` (default `7.4` kW, discrete ~28 kWh sessions)
+- `boiler_kwh`, `boiler_mode`: `"standard"` | `"solar"` (real 2 kW PV-surplus diverter with winter/grid fallback) | `"night"` (night timer or cheapest dynamic hours)
+- `ac_kwh` — summer heatwave cooling curve (Cooling Degree Days above 18.5 °C)
 - `other_kwh`, `other_pattern`: `"constant"` | `"daytime"` | `"evening"` | `"summer"` | `"winter"` (pool pump, spa, induction, home server, ...)
 
 ## How the answer works
@@ -89,7 +89,7 @@ A `5 kWh` battery (€3,000) saves more per year (€252/yr, 67% self-sufficient
 - One solar curve for mid-latitudes, scaled to your yield. No weather, roof direction or shading.
 - 90% round-trip efficiency and 0.5C power for every battery.
 - Every battery size costs the same per kWh.
-- No taxes, subsidies, smart EV/heat-pump steering or grid services (imbalance trading).
+- No taxes, subsidies, vehicle-to-grid (V2G) or grid services (imbalance trading).
 - The results have not yet been checked against measured homes.
 
 The full list is at [energysimulator.eu/assumptions](https://energysimulator.eu/assumptions).

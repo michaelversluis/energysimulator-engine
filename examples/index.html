@@ -34,10 +34,11 @@ output[data-answer="no"] .badge{background:#b8432f;color:#fff}
   <details>
     <summary>Extra appliances (optional)</summary>
     <label>Heat pump (kWh/yr)<input name="heat_pump_kwh" type="number" min="0" step="100" value="0"></label>
+    <label>Heat pump type<select name="heat_pump_type"><option value="all_electric">All-electric</option><option value="smart">All-electric (smart / daytime boost)</option><option value="hybrid">Hybrid (gas below ~2°C)</option></select></label>
     <label>Electric car (kWh/yr)<input name="ev_kwh" type="number" min="0" step="100" value="0"></label>
-    <label>EV charging time<select name="ev_charging"><option value="evening">Evening (18–23h)</option><option value="night">Night (00–06h)</option><option value="daytime">Daytime / solar (10–16h)</option></select></label>
+    <label>EV charging<select name="ev_charging"><option value="evening">Evening (18–23h)</option><option value="night">Night (00–06h)</option><option value="daytime">Solar surplus (daytime)</option><option value="smart">Smart (cheapest hours)</option></select></label>
     <label>Electric boiler (kWh/yr)<input name="boiler_kwh" type="number" min="0" step="100" value="0"></label>
-    <label>Boiler timing<select name="boiler_mode"><option value="standard">Standard (morning &amp; evening)</option><option value="solar">Midday solar timer (11–15h)</option><option value="night">Night timer (01–05h)</option></select></label>
+    <label>Boiler timing<select name="boiler_mode"><option value="standard">Morning / evening</option><option value="solar">Solar surplus diverter</option><option value="night">Night timer</option></select></label>
     <label>Air conditioning (kWh/yr)<input name="ac_kwh" type="number" min="0" step="100" value="0"></label>
     <label>Other appliance (kWh/yr)<input name="other_kwh" type="number" min="0" step="100" value="0"></label>
   </details>
@@ -52,7 +53,7 @@ const TEXT = { yes: "Yes, a battery likely pays off.", maybe: "It is close.", no
 const fmt = (n) => (n < 0 ? "−" : "+") + Math.round(Math.abs(n)).toLocaleString("en-US");
 
 function update() {
-  const input = Object.fromEntries([...new FormData(form)].map(([k, v]) => [k, k === "ev_charging" || k === "boiler_mode" ? v : Number(v)]));
+  const input = Object.fromEntries([...new FormData(form)].map(([k, v]) => [k, ["heat_pump_type", "ev_charging", "boiler_mode"].includes(k) ? v : Number(v)]));
   const v = batteryVerdict(input);
   out.dataset.answer = v.answer;
   out.innerHTML = "";

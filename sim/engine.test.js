@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { simulate, buildYear, dispatch, sweepBattery, dayView, DAYS, STEPS_PER_DAY } from "./engine.js";
+import { simulate, buildYear, dispatch, sweepBattery, dayView, dailyOutdoorTemp, heatPumpCop, DAYS, STEPS_PER_DAY } from "./engine.js";
 
 const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg}: ${a} vs ${b}`);
 
@@ -270,7 +270,7 @@ test("extra appliances add exact annual totals with realistic seasonal and daily
   assert.ok(daySum(acNorth, 205) > 3, "AC runs in northern summer");
   const acSouth = buildYear({ consumption_kwh: 0, pv_kwp: 0, yield_kwh_per_kwp: 1000, ac_kwh: 500, hemisphere: "south" }).load;
   assert.equal(daySum(acSouth, 205), 0, "no AC in southern winter");
-  assert.ok(daySum(acSouth, 20) > 3, "AC runs in southern summer");
+  assert.ok(daySum(acSouth, 22) > 3, "AC runs in southern summer");
 });
 
 test("solar boiler and daytime EV raise direct solar self-consumption compared to evening/standard", () => {
@@ -289,4 +289,67 @@ test("extra appliances can be layered on top of measured smart-meter load", () =
   const measured = new Float64Array(DAYS * STEPS_PER_DAY).fill(0.1); // 3,504 kWh/yr
   const r = simulate({ consumption_kwh: 1, measured, heat_pump_kwh: 3000, pv_kwp: 4, battery_kwh: 5 });
   near(r.series.pvBat.consumed, 3504 + 3000, 0.1, "measured + added heat pump");
+});
+
+test("heat pump models cold-snap COP spikes, hybrid gas cutoff and smart midday/dynamic boost", () => {
+  const daySum = (arr, d) => arr.subarray(d * 96, d * 96 + 96).reduce((a, b) => a + b, 0);
+  // Find coldest and mildest winter days (Jan–Feb)
+  let coldDay = 0, mildDay = 0, minT = 99, maxT = -99;
+  for (let d = 0; d < 60; d++) {
+    const t = dailyOutdoorTemp(d);
+    if (t < minT) { minT = t; coldDay = d; }
+    if (t > maxT) { maxT = t; mildDay = d; }
+  }
+  assert.ok(minT < -1, `cold snap reaches sub-zero (got ${minT})`);
+  assert.ok(heatPumpCop(minT) < heatPumpCop(maxT) - 0.8, "COP drops markedly during cold snap");
+
+  const ae = buildYear({ consumption_kwh: 0, pv_kwp: 0, heat_pump_kwh: 3500, heat_pump_type: "all_electric" }).load;
+  const hyb = buildYear({ consumption_kwh: 0, pv_kwp: 0, heat_pump_kwh: 2000, heat_pump_type: "hybrid" }).load;
+  near(ae.reduce((a, b) => a + b, 0), 3500, 0.01, "all-electric exact total");
+  near(hyb.reduce((a, b) => a + b, 0), 2000, 0.01, "hybrid exact total");
+  assert.ok(daySum(ae, coldDay) > 2 * daySum(ae, mildDay), "cold snap spikes all-electric heat pump >2x vs mild winter day");
+  assert.equal(daySum(hyb, coldDay), 0, "hybrid heat pump hands sub-1°C cold snap off to gas boiler");
+  assert.ok(daySum(hyb, 80) > 2, "hybrid heat pump runs actively in mild spring");
+
+  // Smart heat pump shifts load to midday solar and lowers bill
+  const common = { consumption_kwh: 3500, pv_kwp: 5, yield_kwh_per_kwp: 950, battery_kwh: 0, import_price: 0.30, export_price: 0.08, heat_pump_kwh: 3500 };
+  const rStd = simulate({ ...common, heat_pump_type: "all_electric" });
+  const rSmart = simulate({ ...common, heat_pump_type: "smart" });
+  assert.ok(rSmart.pv.selfConsumed > rStd.pv.selfConsumed + 150, "smart heat pump absorbs more direct solar");
+  assert.ok(rSmart.pv.cost < rStd.pv.cost, "smart heat pump lowers electricity cost");
+});
+
+test("EV models discrete high-power charging sessions and smart dynamic/solar charging", () => {
+  const daySum = (arr, d) => arr.subarray(d * 96, d * 96 + 96).reduce((a, b) => a + b, 0);
+  const ev = buildYear({ consumption_kwh: 0, pv_kwp: 0, ev_kwh: 2500, ev_charging: "evening", ev_power_kw: 7.4 }).load;
+  near(ev.reduce((a, b) => a + b, 0), 2500, 0.01, "EV exact annual total");
+  let activeDays = 0, peakKw = 0;
+  for (let d = 0; d < DAYS; d++) if (daySum(ev, d) > 0.1) activeDays++;
+  for (let i = 0; i < ev.length; i++) peakKw = Math.max(peakKw, ev[i] * 4);
+  assert.ok(activeDays >= 70 && activeDays <= 110, `2,500 kWh EV charges ~2x/week (got ${activeDays} days)`);
+  near(peakKw, 7.4, 0.05, "EV draws full 7.4 kW charger power during session");
+
+  // Smart dynamic charging picks cheapest hours and costs much less than evening charging
+  const spot = new Float64Array(DAYS * 24);
+  for (let d = 0; d < DAYS; d++) {
+    for (let h = 0; h < 24; h++) spot[d * 24 + h] = h >= 18 && h < 22 ? 0.35 : h >= 1 && h < 5 ? 0.04 : 0.15;
+  }
+  const dynCommon = { consumption_kwh: 3500, pv_kwp: 0, battery_kwh: 0, tariff: "dynamic", spot_prices: spot, import_price: 0.25, export_price: 0.08, ev_kwh: 2500 };
+  const evEve = simulate({ ...dynCommon, ev_charging: "evening" });
+  const evSmart = simulate({ ...dynCommon, ev_charging: "smart" });
+  assert.ok(evSmart.base.cost < evEve.base.cost - 400, "smart dynamic EV charging beats evening peak prices dramatically");
+});
+
+test("solar boiler diverter uses real PV surplus and falls back cleanly without sun", () => {
+  // Without any solar panels, solar diverter falls back to evening (not fake midday sun)
+  const noPv = buildYear({ consumption_kwh: 0, pv_kwp: 0, boiler_kwh: 1500, boiler_mode: "solar" }).load;
+  near(noPv.reduce((a, b) => a + b, 0), 1500, 0.01, "solar boiler conserves energy even with 0 PV");
+  const middayNoPv = noPv.subarray(172 * 96 + 44, 172 * 96 + 60).reduce((a, b) => a + b, 0);
+  const eveningNoPv = noPv.subarray(172 * 96 + 72, 172 * 96 + 88).reduce((a, b) => a + b, 0);
+  assert.equal(middayNoPv, 0, "no solar panels → solar boiler does not draw midday power");
+  assert.ok(eveningNoPv > 3, "no solar panels → solar boiler tops up in evening");
+
+  // Extreme annual loads still conserve exact kWh without truncation
+  const extreme = buildYear({ consumption_kwh: 3500, pv_kwp: 4, boiler_kwh: 15000, boiler_mode: "solar", ev_kwh: 25000, ev_charging: "daytime" }).load;
+  near(extreme.reduce((a, b) => a + b, 0), 43500, 0.1, "extreme appliance loads conserve exact kWh");
 });

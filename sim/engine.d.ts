@@ -7,7 +7,8 @@ export type NetMeteringMode = "none" | "annual";
 export type TariffMode = "flat" | "daynight" | "dynamic";
 export type VerdictAnswer = "yes" | "maybe" | "no";
 export type Hemisphere = "north" | "south";
-export type EvChargingMode = "evening" | "night" | "daytime";
+export type HeatPumpType = "all_electric" | "smart" | "hybrid";
+export type EvChargingMode = "evening" | "night" | "daytime" | "smart";
 export type BoilerMode = "standard" | "solar" | "night";
 export type OtherLoadPattern = "constant" | "daytime" | "evening" | "summer" | "winter";
 
@@ -45,8 +46,10 @@ export interface SimulationInput {
   currency?: string;
   hemisphere?: Hemisphere;
   heat_pump_kwh?: number;
+  heat_pump_type?: HeatPumpType;
   ev_kwh?: number;
   ev_charging?: EvChargingMode;
+  ev_power_kw?: number;
   boiler_kwh?: number;
   boiler_mode?: BoilerMode;
   ac_kwh?: number;
@@ -75,8 +78,10 @@ export interface ResolvedSimulationInput {
   currency: string;
   hemisphere: Hemisphere;
   heat_pump_kwh: number;
+  heat_pump_type: HeatPumpType;
   ev_kwh: number;
   ev_charging: EvChargingMode;
+  ev_power_kw: number;
   boiler_kwh: number;
   boiler_mode: BoilerMode;
   ac_kwh: number;
@@ -212,8 +217,10 @@ export interface MonthlyRow {
 }
 
 export function stepPrices(input: SimulationInput): StepPrices | null;
+export function dailyOutdoorTemp(day: number, hemisphere?: Hemisphere): number;
+export function heatPumpCop(tempC: number): number;
 export function solarShape(day: number, hour: number, hemisphere?: Hemisphere): number;
-export function buildYear(input: SimulationInput): YearSeries;
+export function buildYear(input: SimulationInput, prices?: StepPrices | null): YearSeries;
 export function dispatch(
   load: ArrayLike<number>,
   sun: ArrayLike<number>,
