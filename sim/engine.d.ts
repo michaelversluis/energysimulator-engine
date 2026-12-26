@@ -7,6 +7,7 @@ export type NetMeteringMode = "none" | "annual";
 export type TariffMode = "flat" | "daynight" | "dynamic";
 export type VerdictAnswer = "yes" | "maybe" | "no";
 export type Hemisphere = "north" | "south";
+export type PvOrientation = "south" | "east_west" | "flat" | "east" | "west";
 export type HeatPumpType = "all_electric" | "smart" | "hybrid";
 export type EvChargingMode = "evening" | "night" | "daytime" | "smart";
 export type BoilerMode = "standard" | "solar" | "night";
@@ -32,15 +33,21 @@ export interface SimulationInput {
   profile?: ProfileName;
   pv_kwp?: number;
   yield_kwh_per_kwp?: number;
+  pv_orientation?: PvOrientation;
+  solar_weather?: boolean;
   battery_kwh?: number;
   import_price?: number;
   export_price?: number;
+  feed_in_fee?: number;
   net_metering?: NetMeteringMode;
   tariff?: TariffMode;
   night_price?: number;
   night_from?: number;
   night_to?: number;
   spot_prices?: ArrayLike<number> | null;
+  battery_grid_export?: boolean;
+  energy_tax?: number;
+  tax_refund_on_export?: boolean;
   pv_cost_per_kwp?: number;
   battery_cost_per_kwh?: number;
   currency?: string;
@@ -64,15 +71,21 @@ export interface ResolvedSimulationInput {
   profile: ProfileName;
   pv_kwp: number;
   yield_kwh_per_kwp: number;
+  pv_orientation: PvOrientation;
+  solar_weather: boolean;
   battery_kwh: number;
   import_price: number;
   export_price: number;
+  feed_in_fee: number;
   net_metering: NetMeteringMode;
   tariff: TariffMode;
   night_price: number;
   night_from: number;
   night_to: number;
   spot_prices: ArrayLike<number> | null;
+  battery_grid_export: boolean;
+  energy_tax: number;
+  tax_refund_on_export: boolean;
   pv_cost_per_kwp: number;
   battery_cost_per_kwh: number;
   currency: string;
@@ -128,6 +141,9 @@ export interface DispatchResult {
   exported: number;
   imported: number;
   gridCharged: number;
+  gridExported: number;
+  gridToGridExport: number;
+  solarToGridExport: number;
   cycles: number;
   importSeries: Float64Array;
   exportSeries: Float64Array;
@@ -161,6 +177,9 @@ export interface SimulationResult {
     selfConsumed: number;
     shifted: number;
     gridCharged: number;
+    gridExported: number;
+    gridToGridExport: number;
+    taxRefunded: number;
     exported: number;
     imported: number;
     cycles: number;
@@ -216,16 +235,35 @@ export interface MonthlyRow {
   produced: number;
 }
 
+export interface DispatchOptions {
+  gridExport?: boolean;
+  energyTax?: number;
+  taxRefundOnExport?: boolean;
+}
+
+export interface ComparisonOption {
+  id: "solar" | "smart_ev" | "solar_boiler" | "smart_heat_pump" | "battery";
+  saving: number;
+  capex: number;
+  paybackYears: number | null;
+  kwp?: number;
+  kwh?: number;
+  mode?: EvChargingMode;
+  answer?: VerdictAnswer;
+}
+
 export function stepPrices(input: SimulationInput): StepPrices | null;
 export function dailyOutdoorTemp(day: number, hemisphere?: Hemisphere): number;
 export function heatPumpCop(tempC: number): number;
-export function solarShape(day: number, hour: number, hemisphere?: Hemisphere): number;
+export function dailySolarCloud(day: number, hemisphere?: Hemisphere): number;
+export function solarShape(day: number, hour: number, hemisphere?: Hemisphere, orientation?: PvOrientation): number;
 export function buildYear(input: SimulationInput, prices?: StepPrices | null): YearSeries;
 export function dispatch(
   load: ArrayLike<number>,
   sun: ArrayLike<number>,
   batteryKwh: number,
   prices?: StepPrices | null,
+  opts?: DispatchOptions | null,
 ): DispatchResult;
 export function simulate(raw?: SimulationInput): SimulationResult;
 export function dayView(result: SimulationResult, day: number): DayView;
@@ -233,3 +271,4 @@ export function sweepBattery(raw?: SimulationInput, sizes?: number[]): SweepRow[
 export function lifetimeValue(saving: number, capex: number, years?: number): number;
 export function batteryVerdict(raw?: SimulationInput, rows?: SweepRow[]): BatteryVerdict | null;
 export function monthly(result: SimulationResult): MonthlyRow[];
+export function compareOptions(raw?: SimulationInput, precomputed?: { result?: SimulationResult | null; verdict?: BatteryVerdict | null }): ComparisonOption[];

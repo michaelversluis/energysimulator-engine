@@ -52,6 +52,13 @@ Hourly prices: pass `tariff: "dynamic"` and `spot_prices`, the `hourly` list fro
 (shifted to match your `import_price` and `export_price` averages, keeping the real hourly pattern).
 For southern-hemisphere countries (Australia, New Zealand, South Africa), pass `hemisphere: "south"`.
 
+Solar, tariffs & trading options:
+- `pv_orientation`: `"south"` (default) | `"east_west"` | `"flat"` | `"east"` | `"west"`
+- `solar_weather`: `true` (default, deterministic multi-day cloudiness) | `false` (smooth clear-sky)
+- `feed_in_fee`: per-kWh export fee deducted on every exported kWh (e.g. Dutch *terugleverkosten*, works on all tariffs including annual net metering)
+- `battery_grid_export`, `energy_tax`, `tax_refund_on_export`: opt-in dynamic peak export from the battery, modelling double energy tax on grid-to-grid cycles (`tax_refund_on_export: false`) vs certified tax refund (`tax_refund_on_export: true`)
+- `compareOptions(input)`: compares concrete home upgrades (smart EV charging, solar boiler diverter, smart heat-pump schedule, solar panels, best battery) ranked by payback on your own inputs
+
 Extra appliances (each defaults to `0` and is added on top of `consumption_kwh` or `measured` with realistic weather, power and surplus physics):
 - `heat_pump_kwh`, `heat_pump_type`: `"all_electric"` (degree-day & temperature-dependent COP with winter cold snaps + hot-water base) | `"smart"` (shifts 35% thermal buffer + hot water to midday solar or cheapest dynamic hours) | `"hybrid"` (gas boiler takes over below ~2 °C)
 - `ev_kwh`, `ev_charging`: `"evening"` | `"night"` | `"daytime"` (real PV-surplus wallbox with grid top-up) | `"smart"` (cheapest dynamic hours or PV surplus), `ev_power_kw` (default `7.4` kW, discrete ~28 kWh sessions)
@@ -78,15 +85,15 @@ not a forecast; they are in `VERDICT` in `sim/engine.js`.
 For the home in the code snippet above (3,500 kWh/yr, 4 kWp solar at 950 kWh/kWp, €0.30 import, €0.08 export, €600/kWh battery):
 
 - **Grid only:** €1,050/yr
-- **With solar:** €491/yr (33% self-sufficient)
-- **Best battery size (`2.5 kWh`, €1,500):** €340/yr — saves **€151/yr** (54% self-sufficient, 9.9 yr simple payback)
-- **Lifetime result after purchase, wear and interest:** **−€419** (cautious) · **+€206** (expected) · **+€632** (favourable) → **`maybe`**
+- **With solar:** €494/yr (33% self-sufficient)
+- **Best battery size (`2.5 kWh`, €1,500):** €348/yr — saves **€146/yr** (52% self-sufficient, 10.3 yr simple payback)
+- **Lifetime result after purchase, wear and interest:** **−€459** (cautious) · **+€143** (expected) · **+€554** (favourable) → **`maybe`**
 
-A `5 kWh` battery (€3,000) saves more per year (€252/yr, 67% self-sufficient), but leaves less over its life because doubling the size doubles the cost without doubling the saving.
+A `5 kWh` battery (€3,000) saves more per year (€247/yr, 66% self-sufficient), but leaves less over its life because doubling the size doubles the cost without doubling the saving.
 
 ## Known limits
 
-- One solar curve for mid-latitudes, scaled to your yield. No weather, roof direction or shading.
+- Deterministic mid-latitude cloudiness and roof orientation profiles, scaled to your yield. No local forecast, tilt angle or shading.
 - 90% round-trip efficiency and 0.5C power for every battery.
 - Every battery size costs the same per kWh.
 - No taxes, subsidies, vehicle-to-grid (V2G) or grid services (imbalance trading).

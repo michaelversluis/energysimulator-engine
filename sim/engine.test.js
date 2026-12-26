@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { simulate, buildYear, dispatch, sweepBattery, dayView, dailyOutdoorTemp, heatPumpCop, DAYS, STEPS_PER_DAY } from "./engine.js";
+import { simulate, buildYear, dispatch, sweepBattery, dayView, dailyOutdoorTemp, heatPumpCop, dailySolarCloud, compareOptions, DAYS, STEPS_PER_DAY } from "./engine.js";
 
 const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg}: ${a} vs ${b}`);
 
@@ -352,4 +352,78 @@ test("solar boiler diverter uses real PV surplus and falls back cleanly without 
   // Extreme annual loads still conserve exact kWh without truncation
   const extreme = buildYear({ consumption_kwh: 3500, pv_kwp: 4, boiler_kwh: 15000, boiler_mode: "solar", ev_kwh: 25000, ev_charging: "daytime" }).load;
   near(extreme.reduce((a, b) => a + b, 0), 43500, 0.1, "extreme appliance loads conserve exact kWh");
+});
+
+test("roof orientations reshape solar curves and cloudiness adds realistic day-to-day variation", () => {
+  const daySum = (arr, d) => arr.subarray(d * 96, d * 96 + 96).reduce((a, b) => a + b, 0);
+  const south = buildYear({ consumption_kwh: 3500, pv_kwp: 4, yield_kwh_per_kwp: 1000, pv_orientation: "south" }).sun;
+  const ew = buildYear({ consumption_kwh: 3500, pv_kwp: 4, yield_kwh_per_kwp: 1000, pv_orientation: "east_west" }).sun;
+  const west = buildYear({ consumption_kwh: 3500, pv_kwp: 4, yield_kwh_per_kwp: 1000, pv_orientation: "west" }).sun;
+  const clear = buildYear({ consumption_kwh: 3500, pv_kwp: 4, yield_kwh_per_kwp: 1000, solar_weather: false }).sun;
+  near(ew.reduce((a, b) => a + b, 0), 4000, 0.01, "east-west preserves annual total");
+  near(west.reduce((a, b) => a + b, 0), 4000, 0.01, "west preserves annual total");
+
+  // East-West lowers midday peak and raises morning/evening direct solar self-consumption
+  const peakOf = (arr) => Math.max(...arr.subarray(172 * 96, 173 * 96));
+  assert.ok(peakOf(ew) < peakOf(south) * 0.88, "east-west significantly flattens midday peak vs south");
+  const rSouth = simulate({ consumption_kwh: 3500, pv_kwp: 4, pv_orientation: "south", battery_kwh: 0 });
+  const rEw = simulate({ consumption_kwh: 3500, pv_kwp: 4, pv_orientation: "east_west", battery_kwh: 0 });
+  const rWest = simulate({ consumption_kwh: 3500, pv_kwp: 4, pv_orientation: "west", battery_kwh: 0 });
+  assert.ok(rEw.pv.selfConsumed > rSouth.pv.selfConsumed + 50, "east-west boosts direct solar self-consumption");
+  assert.ok(rWest.pv.selfConsumed > rSouth.pv.selfConsumed + 40, "west-facing panels boost evening self-consumption vs south");
+
+  // Realistic cloudiness creates cloudy vs sunny summer days while conserving yearly kWh
+  let minJun = Infinity, maxJun = 0;
+  for (let d = 152; d < 182; d++) { const s = daySum(south, d); minJun = Math.min(minJun, s); maxJun = Math.max(maxJun, s); }
+  assert.ok(maxJun > 2.2 * minJun, "June has realistic sunny vs cloudy day variation");
+  assert.ok(dailySolarCloud(172) > 1.0 && dailySolarCloud(355) < 0.8, "solstice weather factors match seasons");
+  assert.ok(Math.abs(daySum(clear, 160) - daySum(clear, 162)) < 0.5, "solar_weather:false keeps smooth clear-sky curve");
+});
+
+test("feed-in fee (terugleverkosten) raises battery value even under annual net metering", () => {
+  const base = { consumption_kwh: 3500, pv_kwp: 5, yield_kwh_per_kwp: 950, battery_kwh: 5, import_price: 0.30, export_price: 0.08, net_metering: "annual" };
+  const noFee = simulate({ ...base, feed_in_fee: 0 });
+  const withFee = simulate({ ...base, feed_in_fee: 0.115 });
+  assert.ok(noFee.battery.saving <= 0, "without feed-in fee, net metering makes battery worthless");
+  assert.ok(withFee.battery.saving > 80, `feed-in fee under net metering makes battery save money (got ${withFee.battery.saving})`);
+  assert.ok(withFee.pv.cost > noFee.pv.cost + 200, "feed-in fee increases solar-only grid bill");
+});
+
+test("dynamic battery grid export: double energy tax kills trading, tax refund unlocks it monotonically", () => {
+  const spot = new Float64Array(DAYS * 24);
+  for (let d = 0; d < DAYS; d++) {
+    for (let h = 0; h < 24; h++) spot[d * 24 + h] = h >= 18 && h < 21 ? 0.24 : h >= 1 && h < 5 ? 0.04 : 0.10;
+  }
+  const common = {
+    consumption_kwh: 3500, pv_kwp: 0, battery_kwh: 15, tariff: "dynamic", spot_prices: spot,
+    import_price: 0.28, export_price: 0.08, battery_grid_export: true, energy_tax: 0.134,
+  };
+  const noRefund = simulate({ ...common, tax_refund_on_export: false });
+  const withRefund = simulate({ ...common, tax_refund_on_export: true });
+  assert.equal(noRefund.battery.gridToGridExport, 0, "with 0.134/kWh double energy tax, 0.20 spot spread is not profitable to re-export");
+  assert.ok(withRefund.battery.gridToGridExport > 1000, "refunding energy tax unlocks profitable peak grid-export arbitrage");
+  assert.ok(withRefund.battery.taxRefunded > 150, "reports exact energy tax refunded on grid-to-grid cycles");
+  assert.ok(withRefund.battery.saving > noRefund.battery.saving + 100, "tax refund increases annual battery saving");
+
+  // Bigger battery never earns less under grid-export arbitrage
+  const s5 = simulate({ ...common, battery_kwh: 5, tax_refund_on_export: true }).battery.saving;
+  const s15 = withRefund.battery.saving;
+  const s20 = simulate({ ...common, battery_kwh: 20, tax_refund_on_export: true }).battery.saving;
+  assert.ok(s15 >= s5 && s20 >= s15, `monotonic trading savings: 5=${s5}, 15=${s15}, 20=${s20}`);
+});
+
+test("compareOptions ranks concrete upgrades honestly by payback on the user's own home", () => {
+  const spot = new Float64Array(DAYS * 24);
+  for (let d = 0; d < DAYS; d++) {
+    for (let h = 0; h < 24; h++) spot[d * 24 + h] = h >= 18 && h < 22 ? 0.30 : h >= 1 && h < 5 ? 0.05 : 0.12;
+  }
+  const opts = compareOptions({
+    consumption_kwh: 3500, pv_kwp: 5, yield_kwh_per_kwp: 950, import_price: 0.30, export_price: 0.05,
+    tariff: "dynamic", spot_prices: spot, ev_kwh: 2500, ev_charging: "evening", boiler_kwh: 1500, boiler_mode: "standard",
+    heat_pump_kwh: 3500, heat_pump_type: "all_electric",
+  });
+  const ids = opts.map((o) => o.id);
+  assert.ok(ids.includes("smart_ev") && ids.includes("solar_boiler") && ids.includes("smart_heat_pump") && ids.includes("solar") && ids.includes("battery"));
+  assert.equal(opts[0].id, "smart_ev", "zero-capex smart EV charging ranks #1 fastest payback");
+  assert.ok(opts.find((o) => o.id === "solar_boiler").paybackYears < opts.find((o) => o.id === "battery").paybackYears, "solar boiler diverter beats battery payback");
 });
