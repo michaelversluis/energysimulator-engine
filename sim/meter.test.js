@@ -203,3 +203,107 @@ test("cumulative meter starting at 0 kWh is still detected as cumulative", () =>
   assert.ok(m.warnings.some((w) => /cumulative/i.test(w)));
   near(m.kwhYear, 3504, 600, "annualised total stays realistic");
 });
+
+test("Fluvius (Belgium) pivoted CSV sums Afname Dag/Nacht, separates Injectie, and skips gas", () => {
+  const lines = ["Van (datum);Van (tijdstip);Tot (datum);Tot (tijdstip);EAN-code;Meter;Metertype;Register;Volume;Eenheid;Validatiestatus"];
+  const from = Date.UTC(2025, 0, 1);
+  let impTot = 0, expTot = 0;
+  for (let d = 0; d < 365; d++) {
+    for (let m = 0; m < 1440; m += 15) {
+      const t = from + d * 86400000 + m * 60000;
+      const t2 = t + 15 * 60000;
+      const dt1 = new Date(t), dt2 = new Date(t2);
+      const d1 = `${pad(dt1.getUTCDate())}-${pad(dt1.getUTCMonth() + 1)}-${dt1.getUTCFullYear()}`;
+      const tm1 = `${pad(dt1.getUTCHours())}:${pad(dt1.getUTCMinutes())}:00`;
+      const d2 = `${pad(dt2.getUTCDate())}-${pad(dt2.getUTCMonth() + 1)}-${dt2.getUTCFullYear()}`;
+      const tm2 = `${pad(dt2.getUTCHours())}:${pad(dt2.getUTCMinutes())}:00`;
+      const h = m / 60;
+      const isNight = h < 7 || h >= 22;
+      const imp = 0.1;
+      const exp = h >= 11 && h < 15 ? 0.2 : 0;
+      impTot += imp; expTot += exp;
+      lines.push(`${d1};${tm1};${d2};${tm2};54144;1SAG;Elektriciteit;${isNight ? "Afname Nacht" : "Afname Dag"};${imp.toFixed(3).replace(".", ",")};kWh;Gevalideerd`);
+      lines.push(`${d1};${tm1};${d2};${tm2};54144;1SAG;Elektriciteit;${isNight ? "Injectie Nacht" : "Injectie Dag"};${exp > 0 ? exp.toFixed(3).replace(".", ",") : ""};kWh;Gevalideerd`);
+      if (m === 0) lines.push(`${d1};${tm1};${d2};${tm2};54144;1GAS;Aardgas;Afname;2,500;m³;Gevalideerd`);
+    }
+  }
+  const res = importMeterCsv(lines.join("\n"));
+  assert.equal(res.format, "fluvius");
+  assert.equal(res.interval, 15);
+  assert.equal(res.mode, "full");
+  near(res.kwhYear, impTot, 1, "Fluvius import total");
+  near(res.exportKwhYear, expTot, 1, "Fluvius export total");
+});
+
+test("AEMO NEM12 (Australia) parses E1 import and B1 export across 30-min intervals and skips Q1", () => {
+  const lines = [
+    "100,NEM12,202501010000,DIST,RETAIL",
+    "200,NMI1234567,E1B1Q1,1,E1,E1,M1,kWh,30,",
+  ];
+  const from = Date.UTC(2025, 0, 1);
+  for (let d = 0; d < 365; d++) {
+    const dt = new Date(from + d * 86400000);
+    const ymd = `${dt.getUTCFullYear()}${pad(dt.getUTCMonth() + 1)}${pad(dt.getUTCDate())}`;
+    const vals = Array.from({ length: 48 }, () => "0.200").join(",");
+    lines.push(`300,${ymd},${vals},A,,,20250102000000,`);
+  }
+  lines.push("200,NMI1234567,E1B1Q1,2,B1,B1,M1,kWh,30,");
+  for (let d = 0; d < 365; d++) {
+    const dt = new Date(from + d * 86400000);
+    const ymd = `${dt.getUTCFullYear()}${pad(dt.getUTCMonth() + 1)}${pad(dt.getUTCDate())}`;
+    const vals = Array.from({ length: 48 }, (_, s) => (s >= 20 && s < 30 ? "0.400" : "0.000")).join(",");
+    lines.push(`300,${ymd},${vals},A,,,20250102000000,`);
+  }
+  lines.push("200,NMI1234567,E1B1Q1,3,Q1,Q1,M1,kVArh,30,");
+  lines.push(`300,20250101,${Array.from({ length: 48 }, () => "9.9").join(",")},A,,,`);
+  lines.push("900");
+
+  const res = importMeterCsv(lines.join("\n"));
+  assert.equal(res.format, "nem12");
+  assert.equal(res.interval, 30);
+  assert.equal(res.mode, "full");
+  near(res.kwhYear, 365 * 48 * 0.2, 1, "NEM12 E1 import");
+  near(res.exportKwhYear, 365 * 10 * 0.4, 1, "NEM12 B1 export");
+});
+
+test("Green Button XML (US/Canada ESPI) parses import, export and ignores gas blocks", () => {
+  const fromSec = Math.floor(Date.UTC(2025, 0, 1) / 1000);
+  const impReadings = [];
+  const expReadings = [];
+  for (let h = 0; h < 24 * 30; h++) {
+    const st = fromSec + h * 3600;
+    impReadings.push(`<IntervalReading><timePeriod><duration>3600</duration><start>${st}</start></timePeriod><value>400</value></IntervalReading>`);
+    if (h % 24 >= 11 && h % 24 < 15) {
+      expReadings.push(`<IntervalReading><timePeriod><duration>3600</duration><start>${st}</start></timePeriod><value>600</value></IntervalReading>`);
+    }
+  }
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry><link rel="self" href="/rt/imp"/><content><ReadingType><commodity>1</commodity><flowDirection>1</flowDirection><powerOfTenMultiplier>0</powerOfTenMultiplier><uom>72</uom></ReadingType></content></entry>
+  <entry><link rel="self" href="/rt/exp"/><content><ReadingType><commodity>1</commodity><flowDirection>19</flowDirection><powerOfTenMultiplier>0</powerOfTenMultiplier><uom>72</uom></ReadingType></content></entry>
+  <entry><link rel="self" href="/rt/gas"/><content><ReadingType><commodity>7</commodity><flowDirection>1</flowDirection><powerOfTenMultiplier>0</powerOfTenMultiplier><uom>119</uom></ReadingType></content></entry>
+  <entry><link rel="up" href="/rt/imp"/><content><IntervalBlock>${impReadings.join("")}</IntervalBlock></content></entry>
+  <entry><link rel="up" href="/rt/exp"/><content><IntervalBlock>${expReadings.join("")}</IntervalBlock></content></entry>
+  <entry><link rel="up" href="/rt/gas"/><content><IntervalBlock><IntervalReading><timePeriod><duration>3600</duration><start>${fromSec}</start></timePeriod><value>9999</value></IntervalReading></IntervalBlock></content></entry>
+</feed>`;
+  const p = parseCsv(xml);
+  assert.equal(p.format, "greenbutton");
+  assert.equal(p.interval, 60);
+  assert.equal(p.hasExport, true);
+  near(p.readings.reduce((a, r) => a + r.kwh, 0), 24 * 30 * 0.4, 0.01, "Green Button import Wh→kWh");
+  near(p.readings.reduce((a, r) => a + (r.exp || 0), 0), 4 * 30 * 0.6, 0.01, "Green Button export Wh→kWh");
+});
+
+test("Octopus Energy CSV with Consumption first, Estimated flag and ISO timezone offsets parses cleanly", () => {
+  const rows = synthYear(30, Date.UTC(2025, 0, 1), 365);
+  const csv = "Consumption (kwh), Estimated, Start, End\n" + rows.map((r) => {
+    const d1 = new Date(r.t), d2 = new Date(r.t + 30 * 60000);
+    const off = d1.getUTCMonth() >= 3 && d1.getUTCMonth() <= 9 ? "+01:00" : "+00:00";
+    const fmt = (d) => `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:00${off}`;
+    return `${r.kwh.toFixed(4)}, 0, ${fmt(d1)}, ${fmt(d2)}`;
+  }).join("\n");
+  const m = importMeterCsv(csv);
+  assert.equal(m.interval, 30);
+  assert.equal(m.mode, "full");
+  near(m.kwhYear, 3500, 5, "Octopus full-year kWh");
+});

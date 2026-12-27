@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { simulate, buildYear, dispatch, sweepBattery, dayView, dailyOutdoorTemp, heatPumpCop, dailySolarCloud, isDstDay, solarShape, compareOptions, projectLifetime, CURRENCIES, DAYS, STEPS_PER_DAY } from "./engine.js";
+import { simulate, buildYear, dispatch, sweepBattery, dayView, monthlyPeaks, isV2hPluggedIn, dailyOutdoorTemp, heatPumpCop, dailySolarCloud, isDstDay, solarShape, compareOptions, projectLifetime, CURRENCIES, DAYS, STEPS_PER_DAY } from "./engine.js";
 
 const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg}: ${a} vs ${b}`);
 
@@ -471,4 +471,67 @@ test("projectLifetime and subsidies model inflation, interest and panel/battery 
   const withSub = simulate({ ...base, subsidy_pct: 21 });
   near(withSub.battery.capex, noSub.battery.capex * 0.79, 0.01, "21% subsidy cuts battery capex by 21%");
   assert.ok(withSub.battery.paybackYears < noSub.battery.paybackYears - 2, "21% subsidy shortens battery payback");
+});
+
+test("capacity tariff and peak shaving cut monthly 15-min peaks and protect dynamic grid charging", () => {
+  // Home with 7.4 kW evening EV charging in Flanders (~€50/kW/yr, 2.5 kW floor)
+  const baseIn = {
+    consumption_kwh: 3500, pv_kwp: 4, yield_kwh_per_kwp: 950, ev_kwh: 3000, ev_charging: "evening", ev_power_kw: 7.4,
+    import_price: 0.30, export_price: 0.05, capacity_tariff_per_kw_year: 50, capacity_min_kw: 2.5,
+  };
+  const noCap = simulate({ ...baseIn, capacity_tariff_per_kw_year: 0, battery_kwh: 10 });
+  const withCap = simulate({ ...baseIn, battery_kwh: 10 });
+
+  assert.ok(withCap.base.avgMonthlyPeakKw > 7, `EV spikes base monthly peak (${withCap.base.avgMonthlyPeakKw.toFixed(2)} kW)`);
+  assert.ok(withCap.battery.avgMonthlyPeakKw < withCap.pv.avgMonthlyPeakKw - 1.4, "10 kWh battery shaves >1.4 kW off monthly peaks");
+  assert.ok(withCap.battery.peakShavingSaving > 70, `peak shaving saves >€70/yr (${withCap.battery.peakShavingSaving.toFixed(0)})`);
+  assert.ok(withCap.battery.saving > noCap.battery.saving + 35, "capacity tariff meaningfully increases net battery saving even after reserve trade-offs");
+
+  // Dynamic night charging must respect peak_shaving_kw and never create a higher monthly peak
+  const spot = new Float64Array(8760);
+  for (let h = 0; h < 8760; h++) spot[h] = (h % 24 >= 1 && h % 24 <= 5) ? 0.04 : (h % 24 >= 17 && h % 24 <= 21) ? 0.32 : 0.14;
+  const dynNoCap = simulate({
+    consumption_kwh: 3500, pv_kwp: 0, battery_kwh: 10, tariff: "dynamic", spot_prices: spot,
+    import_price: 0.30, export_price: 0.08, capacity_tariff_per_kw_year: 0,
+  });
+  const dynCapped = simulate({
+    consumption_kwh: 3500, pv_kwp: 0, battery_kwh: 10, tariff: "dynamic", spot_prices: spot,
+    import_price: 0.30, export_price: 0.08, capacity_tariff_per_kw_year: 50, capacity_min_kw: 2.5, peak_shaving_kw: 2.5,
+  });
+  assert.ok(dynNoCap.battery.avgMonthlyPeakKw > 5, "uncapped 10 kWh dynamic night charging creates >5 kW grid peak");
+  assert.ok(dynCapped.battery.avgMonthlyPeakKw <= 2.51, `capped dynamic charging stays ≤2.5 kW (got ${dynCapped.battery.avgMonthlyPeakKw.toFixed(2)})`);
+  const pkInfo = monthlyPeaks(dynCapped.series.pvBat.importSeries, 2.5);
+  assert.equal(pkInfo.peaks.length, 12);
+  near(pkInfo.avgBilledKw, 2.5, 0.02, "billed peak stays at statutory 2.5 kW floor");
+});
+
+test("V2H models plugged-in schedule, avoids double-counting stationary battery, and enters compareOptions", () => {
+  // Day 0 = Thursday (weekday 3): away 08-17 on workdays; Day 2 = Saturday (weekday 5): home all day
+  assert.equal(isV2hPluggedIn(0, 12, "workdays"), false);
+  assert.equal(isV2hPluggedIn(0, 19, "workdays"), true);
+  assert.equal(isV2hPluggedIn(2, 12, "workdays"), true);
+  assert.equal(isV2hPluggedIn(0, 12, "home"), true);
+
+  const home = {
+    consumption_kwh: 4000, pv_kwp: 6, yield_kwh_per_kwp: 950, ev_kwh: 2500, ev_charging: "evening",
+    import_price: 0.30, export_price: 0.05, battery_kwh: 0, v2h_enabled: true, v2h_kwh: 20, v2h_power_kw: 7.4,
+  };
+  const v2hWork = simulate({ ...home, v2h_schedule: "workdays" });
+  const v2hPart = simulate({ ...home, v2h_schedule: "parttime" });
+  const v2hHome = simulate({ ...home, v2h_schedule: "home" });
+
+  assert.equal(v2hWork.battery.saving, 0, "zero stationary battery always gives zero stationary battery saving even with V2H");
+  assert.ok(v2hWork.v2h.saving > 50, `workdays V2H saves on weekends & late sun (${v2hWork.v2h.saving.toFixed(0)})`);
+  assert.ok(v2hPart.v2h.saving > v2hWork.v2h.saving, "part-time WFH catches more weekday solar than full office week");
+  assert.ok(v2hHome.v2h.saving > v2hPart.v2h.saving, "always-home V2H saves the most");
+  assert.ok(v2hHome.battery.selfSufficiencyPct > v2hHome.pv.selfSufficiencyPct + 25, "V2H strongly lifts self-sufficiency");
+
+  // Stationary battery on top of always-home V2H adds minimal extra saving (honest no-double-count)
+  const noV2hBat = simulate({ ...home, v2h_enabled: false, battery_kwh: 10 });
+  const withV2hBat = simulate({ ...home, v2h_schedule: "home", battery_kwh: 10 });
+  assert.ok(withV2hBat.battery.saving < noV2hBat.battery.saving * 0.25, "stationary battery adds little on top of always-home 20 kWh V2H");
+
+  // compareOptions suggests V2H for EV owners who haven't enabled it yet
+  const opts = compareOptions({ ...home, v2h_enabled: false });
+  assert.ok(opts.some((o) => o.id === "v2h"), "compareOptions includes V2H for EV owners");
 });

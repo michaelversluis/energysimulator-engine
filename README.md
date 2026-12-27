@@ -4,7 +4,7 @@ Is a home battery worth it? This engine answers that with a full year of 15-minu
 your use, your roof, your prices. It is the engine behind [energysimulator.eu](https://energysimulator.eu).
 
 - Plain JavaScript modules. No dependencies, no network calls, works in browsers and in Node.
-- Works with a yearly total or with a smart-meter CSV, plus optional heat pump, EV, electric boiler, AC or other extra loads.
+- Works with a yearly total or with a smart-meter export (generic CSV, HomeWizard/P1, Fluvius BE, NEM12 AU, Green Button XML US/CA, Octopus UK/EU), plus optional heat pump, EV, V2H, electric boiler, AC or other extra loads.
 - One price, day/night prices or hourly prices.
 - Says "no" when a battery does not earn itself back.
 
@@ -58,9 +58,11 @@ Solar, tariffs & trading options:
 - `dst`: `true` (default, shifts summer solar noon +1 h for Daylight Saving Time) | `false`
 - `CURRENCIES`: 26 world currencies with automatic spread-margin and upgrade-cost scaling for high-unit currencies (JPY, HUF, PLN, SEK, NOK, INR, ...)
 - `feed_in_fee`: per-kWh export fee deducted on every exported kWh (e.g. Dutch *terugleverkosten*, works on all tariffs including annual net metering)
+- `capacity_tariff_per_kw_year`, `capacity_min_kw`, `peak_shaving_kw` + `monthlyPeaks()`: monthly 15-minute peak-demand billing (e.g. Belgian Flanders Fluvius *capaciteitstarief*, Sweden, Norway) with battery/V2H peak shaving and peak-safe dynamic grid charging
+- `v2h_enabled`, `v2h_kwh`, `v2h_power_kw`, `v2h_schedule` (`"workdays"` | `"parttime"` | `"home"`), `v2h_cost`: bidirectional Vehicle-to-Home EV storage modelled alongside or instead of a stationary home battery
 - `battery_grid_export`, `energy_tax`, `tax_refund_on_export`: opt-in dynamic peak export from the battery, modelling double energy tax on grid-to-grid cycles (`tax_refund_on_export: false`) vs certified tax refund (`tax_refund_on_export: true`)
 - `subsidy_pct`, `subsidy_amount`, `price_inflation_pct`, `interest_pct`, `pv_degradation_pct`, `battery_degradation_pct` + `projectLifetime(input)`: multi-year cumulative cashflow projection and real discounted payback
-- `compareOptions(input)`: compares concrete home upgrades (smart EV charging, solar boiler diverter, smart heat-pump schedule, solar panels, best battery) ranked by payback on your own inputs
+- `compareOptions(input)`: compares concrete home upgrades (smart EV charging, solar boiler diverter, smart heat-pump schedule, V2H bidirectional charger, solar panels, best battery) ranked by payback on your own inputs
 
 Extra appliances (each defaults to `0` and is added on top of `consumption_kwh` or `measured` with realistic weather, power and surplus physics):
 - `heat_pump_kwh`, `heat_pump_type`: `"all_electric"` (degree-day & temperature-dependent COP with winter cold snaps + hot-water base) | `"smart"` (shifts 35% thermal buffer + hot water to midday solar or cheapest dynamic hours) | `"hybrid"` (gas boiler takes over below ~2 °C)
@@ -99,7 +101,7 @@ A `5 kWh` battery (€3,000) saves more per year (€240/yr, 66% self-sufficient
 - Deterministic mid-latitude cloudiness and roof orientation profiles, scaled to your yield. No local forecast, tilt angle or shading.
 - 90% round-trip efficiency and 0.5C power for every battery.
 - Every battery size costs the same per kWh.
-- No taxes, subsidies, vehicle-to-grid (V2G) or grid services (imbalance trading).
+- No local weather forecast, tilt angle or shading, vehicle-to-grid (V2G) export or imbalance-market trading.
 - The results have not yet been checked against measured homes.
 
 The full list is at [energysimulator.eu/assumptions](https://energysimulator.eu/assumptions).

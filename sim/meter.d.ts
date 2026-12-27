@@ -14,6 +14,7 @@ export interface ParsedCsv {
   interval: number;
   hasExport: boolean;
   multi: boolean;
+  format?: "fluvius" | "nem12" | "greenbutton";
   columns: {
     time: string;
     value: string;
@@ -51,6 +52,7 @@ export type ImportedMeter = YearLoad & {
   columns: ParsedCsv["columns"];
   warnings: string[];
   readings: number;
+  format?: "fluvius" | "nem12" | "greenbutton";
   export?: Float64Array;
   exportKwhYear?: number;
 };

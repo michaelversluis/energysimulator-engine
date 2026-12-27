@@ -1,6 +1,7 @@
-// Smart-meter file parser: turns a CSV export (15-min, 30-min or hourly
-// readings; energy or power; interval or cumulative meter readings) into a
-// full-year load array of 35,040 quarter-hour kWh values for the engine.
+// Smart-meter file parser: turns a CSV or Green Button XML export (15-min,
+// 30-min or hourly readings; energy or power; interval or cumulative meter
+// readings; HomeWizard/P1, Fluvius BE, NEM12 AU, Green Button XML US/CA,
+// Octopus UK/EU) into a full-year load array of 35,040 quarter-hour kWh values.
 // Pure functions, runs in the browser; the file never leaves the device.
 import { STEPS_PER_DAY, DAYS } from "./engine.js";
 
@@ -96,13 +97,223 @@ function unitFactor(header) {
   return null; // unknown: decide from magnitudes
 }
 
+function medianInterval(readings, fallback = 15) {
+  const gaps = [];
+  for (let i = 1; i < Math.min(readings.length, 2000); i++) {
+    const g = (readings[i].t - readings[i - 1].t) / 60000;
+    if (g > 0 && g <= 1440) gaps.push(g);
+  }
+  if (!gaps.length) return fallback;
+  gaps.sort((a, b) => a - b);
+  return Math.round(gaps[Math.floor(gaps.length / 2)]);
+}
+
+/** Parse Australian AEMO NEM12 CSV (100/200/300 records, E* import & B* export registers). */
+function parseNem12(lines) {
+  const warnings = [];
+  const byTime = new Map();
+  let isImport = false, isExport = false, iv = 30, scale = 1, hasExport = false, foundInterval = 0;
+  for (const line of lines) {
+    const cols = splitCsvLine(line, ",");
+    const rec = (cols[0] || "").trim();
+    if (rec === "200") {
+      const suffix = (cols[4] || "").trim().toUpperCase();
+      const uom = (cols[7] || "kWh").trim().toLowerCase();
+      iv = Math.round(Number(cols[8]) || 30);
+      if (iv < 1 || iv > 1440) iv = 30;
+      if (!foundInterval) foundInterval = iv;
+      isImport = /^E\d/.test(suffix);
+      isExport = /^B\d/.test(suffix);
+      scale = uom === "wh" ? 0.001 : uom === "mwh" ? 1000 : uom === "kw" ? iv / 60 : uom === "w" ? iv / 60000 : 1;
+    } else if (rec === "300" && (isImport || isExport)) {
+      const m = (cols[1] || "").trim().match(/^(\d{4})(\d{2})(\d{2})$/);
+      if (!m) continue;
+      const dayStart = validUtc(+m[1], +m[2], +m[3], 0, 0);
+      if (Number.isNaN(dayStart)) continue;
+      const slots = Math.round(1440 / iv);
+      for (let s = 0; s < slots; s++) {
+        const raw = cols[2 + s];
+        if (raw === undefined) break;
+        const v = Number(raw.trim());
+        if (!Number.isFinite(v) || v < 0) continue;
+        const kwh = v * scale;
+        if (kwh >= 500) continue;
+        const t = dayStart + s * iv * 60000;
+        let o = byTime.get(t);
+        if (!o) { o = { t, kwh: 0, exp: 0, dt: iv }; byTime.set(t, o); }
+        if (isImport) o.kwh += kwh;
+        else { o.exp += kwh; if (kwh > 0) hasExport = true; }
+      }
+    }
+  }
+  const readings = [...byTime.values()].sort((a, b) => a.t - b.t);
+  if (readings.length < 10) throw new Error("NEM12 file contains fewer than 10 usable intervals.");
+  const interval = foundInterval || medianInterval(readings, 30);
+  if (!hasExport) for (const r of readings) delete r.exp;
+  return {
+    readings, interval, hasExport, multi: true, format: "nem12",
+    columns: { time: "NEM12", value: "NEM12 Import (E)", ...(hasExport ? { export: "NEM12 Export (B)" } : {}) },
+    warnings,
+  };
+}
+
+/** Parse North American Green Button ESPI XML (<IntervalReading> + <ReadingType>). */
+function parseGreenButtonXml(text) {
+  const warnings = [];
+  const tagVal = (chunk, name) => {
+    const m = chunk.match(new RegExp(`<(?:[\\w-]+:)?${name}\\b[^>]*>([^<]*)<\\/`, "i"));
+    return m ? m[1].trim() : null;
+  };
+  const linkHref = (chunk, rel) => {
+    const m = chunk.match(new RegExp(`<link\\b[^>]*\\brel=["']${rel}["'][^>]*\\bhref=["']([^"']+)["']`, "i"))
+      || chunk.match(new RegExp(`<link\\b[^>]*\\bhref=["']([^"']+)["'][^>]*\\brel=["']${rel}["']`, "i"));
+    return m ? m[1].trim() : null;
+  };
+  const parseRt = (chunk) => {
+    const mult = Number(tagVal(chunk, "powerOfTenMultiplier") ?? 0);
+    const uom = Number(tagVal(chunk, "uom") ?? 72); // 72 = Wh in ESPI
+    const flow = Number(tagVal(chunk, "flowDirection") ?? 1); // 1 = import, 19 = reverse/export
+    const commodity = Number(tagVal(chunk, "commodity") ?? 1); // 1 = electricity, 7 = gas
+    return {
+      mult: Number.isFinite(mult) ? mult : 0,
+      uom: Number.isFinite(uom) ? uom : 72,
+      isExport: flow === 19,
+      isGas: commodity === 7 || uom === 119 || uom === 169,
+    };
+  };
+  const entries = text.includes("<entry") ? text.split(/<entry\b[^>]*>/i).slice(1) : [text];
+  const rtByHref = new Map();
+  let defaultRt = { mult: 0, uom: 72, isExport: false, isGas: false };
+  for (const e of entries) {
+    if (/ReadingType\b/i.test(e)) {
+      const rt = parseRt(e);
+      const self = linkHref(e, "self");
+      if (self) rtByHref.set(self, rt);
+      if (!rt.isGas && !rt.isExport) defaultRt = rt;
+    }
+  }
+  const byTime = new Map();
+  let hasExport = false;
+  for (const e of entries) {
+    if (!/IntervalReading\b/i.test(e)) continue;
+    let rt = defaultRt;
+    if (/ReadingType\b/i.test(e)) {
+      rt = parseRt(e);
+    } else {
+      const up = linkHref(e, "up");
+      if (up) {
+        const upBase = up.replace(/\/IntervalBlock.*$/i, "");
+        for (const [href, cand] of rtByHref.entries()) {
+          if (href === up || up.includes(href) || href.includes(upBase)) { rt = cand; break; }
+        }
+      }
+      if (/reverse|export|generat/i.test(tagVal(e, "title") || "")) rt = { ...rt, isExport: true };
+    }
+    if (rt.isGas) continue;
+    const k = Math.pow(10, rt.mult) * (rt.uom === 72 ? 0.001 : 1);
+    let pos = 0;
+    const openRe = /<(?:[\w-]+:)?IntervalReading\b[^>]*>/gi;
+    const closeRe = /<\/(?:[\w-]+:)?IntervalReading>/gi;
+    while (true) {
+      openRe.lastIndex = pos;
+      const om = openRe.exec(e);
+      if (!om) break;
+      closeRe.lastIndex = om.index + om[0].length;
+      const cm = closeRe.exec(e);
+      if (!cm) break;
+      const block = e.slice(om.index, cm.index);
+      pos = cm.index + cm[0].length;
+      const startSec = Number(tagVal(block, "start"));
+      const durSec = Number(tagVal(block, "duration") ?? 900);
+      const val = Number(tagVal(block, "value"));
+      if (!Number.isFinite(startSec) || !Number.isFinite(val) || val < 0) continue;
+      const kwh = val * k;
+      if (kwh >= 500) continue;
+      const t = startSec * 1000;
+      const dt = Math.max(1, Math.round((Number.isFinite(durSec) && durSec > 0 ? durSec : 900) / 60));
+      let o = byTime.get(t);
+      if (!o) { o = { t, kwh: 0, exp: 0, dt }; byTime.set(t, o); }
+      if (rt.isExport) { o.exp += kwh; if (kwh > 0) hasExport = true; }
+      else o.kwh += kwh;
+    }
+  }
+  const readings = [...byTime.values()].sort((a, b) => a.t - b.t);
+  if (readings.length < 10) throw new Error("Green Button XML contains fewer than 10 usable readings.");
+  const interval = medianInterval(readings, 15);
+  if (!hasExport) for (const r of readings) delete r.exp;
+  return {
+    readings, interval, hasExport, multi: hasExport, format: "greenbutton",
+    columns: { time: "Green Button XML", value: "Green Button Import", ...(hasExport ? { export: "Green Button Export" } : {}) },
+    warnings,
+  };
+}
+
+/** Parse Belgian Fluvius pivoted CSV (Register = Afname Dag/Nacht, Injectie Dag/Nacht; Volume). */
+function parseFluvius(header, body, num) {
+  const findCol = (re) => header.findIndex((h) => re.test(h));
+  const regCol = findCol(/register|telwerk/i);
+  const volCol = findCol(/volume|waarde|value|hoeveelheid/i);
+  if (regCol < 0 || volCol < 0) return null;
+  const sample = body.slice(0, 80);
+  const looksFluvius = sample.some((r) => /afname|injectie|pr[eé]l[eè]vement|injection/i.test(r[regCol] || ""));
+  if (!looksFluvius) return null;
+
+  const dateCol = findCol(/van.*dat|start.*dat|^datum$|^date$/i);
+  const timeCol = findCol(/van.*tijd|start.*tijd|^tijd|^heure/i);
+  const typeCol = findCol(/metertype|energie|energy/i);
+  const unitCol = findCol(/eenheid|unit/i);
+  const dCol = dateCol >= 0 ? dateCol : 0;
+
+  const byTime = new Map();
+  let hasExport = false;
+  for (const r of body) {
+    if (typeCol >= 0 && /gas|aardgas/i.test(r[typeCol] || "")) continue;
+    const unitTxt = unitCol >= 0 ? (r[unitCol] || "").trim().toLowerCase() : "kwh";
+    if (/m3|m³/.test(unitTxt)) continue;
+    const scale = unitTxt === "wh" ? 0.001 : unitTxt === "mwh" ? 1000 : 1;
+    const stampStr = timeCol >= 0 && timeCol !== dCol ? `${r[dCol]} ${r[timeCol]}` : r[dCol];
+    const t = parseStamp(stampStr, { mdFirst: false });
+    const v = num(r[volCol]);
+    if (Number.isNaN(t) || Number.isNaN(v) || v < 0) continue;
+    const kwh = v * scale;
+    if (kwh >= 500) continue;
+    const reg = (r[regCol] || "").toLowerCase();
+    const isExp = /inject|terug|export/.test(reg);
+    const isImp = /afname|pr[eé]l[eè]v|import|verbruik/.test(reg);
+    if (!isExp && !isImp) continue;
+    let o = byTime.get(t);
+    if (!o) { o = { t, kwh: 0, exp: 0, dt: 15 }; byTime.set(t, o); }
+    if (isExp) { o.exp += kwh; if (kwh > 0) hasExport = true; }
+    else o.kwh += kwh;
+  }
+  const readings = [...byTime.values()].sort((a, b) => a.t - b.t);
+  if (readings.length < 10) throw new Error("Fluvius CSV contains fewer than 10 usable electricity readings.");
+  const interval = medianInterval(readings, 15);
+  for (const r of readings) r.dt = interval;
+  if (!hasExport) for (const r of readings) delete r.exp;
+  return {
+    readings, interval, hasExport, multi: true, format: "fluvius",
+    columns: { time: header[dCol] || "Fluvius", value: "Fluvius Afname", ...(hasExport ? { export: "Fluvius Injectie" } : {}) },
+    warnings: [],
+  };
+}
+
 /**
- * Parse CSV text. Returns { readings: [{t, kwh}], interval (min), columns, warnings }.
- * Readings are interval energies in kWh, sorted by time.
+ * Parse smart-meter CSV or Green Button XML text.
+ * Supports generic CSV, HomeWizard/P1, Fluvius (BE), NEM12 (AU), Green Button XML (US/CA) & Octopus (UK/EU).
+ * Returns { readings: [{t, kwh, exp?, dt}], interval (min), columns, warnings, format? }.
  */
 export function parseCsv(text) {
+  const trimmed = String(text || "").replace(/^\uFEFF/, "").trim();
+  if (/^<\?xml\b|^<feed\b/i.test(trimmed) || /<(?:[\w-]+:)?IntervalReading\b/i.test(trimmed)) {
+    return parseGreenButtonXml(trimmed);
+  }
   const warnings = [];
-  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+  const lines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+  if (lines.length < 2) throw new Error("The file has fewer than 10 rows.");
+  if (/^100,NEM12\b/i.test(lines[0]) || (lines.some((l) => /^200,/.test(l)) && lines.some((l) => /^300,\d{8},/.test(l)))) {
+    return parseNem12(lines);
+  }
   if (lines.length < 10) throw new Error("The file has fewer than 10 rows.");
   const d = detectDelimiter(lines);
   const rows = lines.map((l) => splitCsvLine(l, d));
@@ -117,6 +328,11 @@ export function parseCsv(text) {
   const flat = body.slice(0, 300).flat();
   const dec = d === ";" || flat.some((c) => /^-?\d+,\d{1,2}$/.test(c.trim()) || /^-?\d+,\d{4,}$/.test(c.trim())) || (flat.some((c) => /^-?\d+,\d{3}$/.test(c.trim())) && !flat.some((c) => /^-?\d+\.\d+$/.test(c.trim())));
   const num = (c) => toNumber(c, dec);
+  // Fluvius (Belgium) pivoted Register/Volume format
+  if (header.length >= 4) {
+    const fluvius = parseFluvius(header, body, num);
+    if (fluvius) return fluvius;
+  }
   const ncol = Math.max(...body.slice(0, 50).map((r) => r.length));
   // time column: the one that parses as a date most often; a separate date+time pair is merged
   const sample = body.slice(0, 200), N = sample.length;
@@ -145,9 +361,9 @@ export function parseCsv(text) {
   // "Import T2 kWh" = normal + off-peak tariff) and every export column is kept apart, so a home
   // that already has solar keeps both sides of its meter. Unnamed files: the single best column.
   const numScore = (ci) => sample.filter((r) => !Number.isNaN(num(r[ci] ?? ""))).length;
-  const pref = /kwh|consum|import|verbruik|afname|levering|bezug|consommation|consumo|usage|energy|value|wh\b|\bkw\b/i;
+  const pref = /kwh|consum|import|verbruik|afname|pr[eé]l[eè]v|levering|bezug|consommation|consumo|usage|energy|value|wh\b|\bkw\b/i;
   const anti = /export|terug|einspeis|inject|generat|product|solar|pv|feed|teruglever|return/i;
-  const skip = /max|\bl[123]\b|volt|amp|current|gas|m3|m³|price|prijs|preis|prix|cost|kosten/i; // phase peaks, voltage, gas, prices
+  const skip = /max|\bl[123]\b|volt|amp|current|gas|m3|m³|price|prijs|preis|prix|cost|kosten|estimat|valid|status|qualit|flag/i; // phase peaks, voltage, gas, prices, flags
   const numeric = [];
   for (let ci = 0; ci < ncol; ci++) if (ci !== tCol && ci !== timeCol && numScore(ci) >= N * 0.5) numeric.push(ci);
   // grid export only; solar *production* columns (inverter data) are not export and are left out
@@ -324,6 +540,7 @@ export function importMeterCsv(text) {
   }
   return {
     ...year, interval: parsed.interval, columns: parsed.columns, warnings, readings: parsed.readings.length,
+    ...(parsed.format ? { format: parsed.format } : {}),
     ...(exportYear ? { export: exportYear.load, exportKwhYear: exportYear.kwhYear } : {}),
   };
 }

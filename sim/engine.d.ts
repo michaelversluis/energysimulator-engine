@@ -10,6 +10,7 @@ export type Hemisphere = "north" | "south";
 export type PvOrientation = "south" | "east_west" | "flat" | "east" | "west";
 export type HeatPumpType = "all_electric" | "smart" | "hybrid";
 export type EvChargingMode = "evening" | "night" | "daytime" | "smart";
+export type V2hSchedule = "workdays" | "parttime" | "home";
 export type BoilerMode = "standard" | "solar" | "night";
 export type OtherLoadPattern = "constant" | "daytime" | "evening" | "summer" | "winter";
 
@@ -48,6 +49,9 @@ export interface SimulationInput {
   import_price?: number;
   export_price?: number;
   feed_in_fee?: number;
+  capacity_tariff_per_kw_year?: number;
+  capacity_min_kw?: number;
+  peak_shaving_kw?: number;
   net_metering?: NetMeteringMode;
   tariff?: TariffMode;
   night_price?: number;
@@ -74,6 +78,11 @@ export interface SimulationInput {
   ev_kwh?: number;
   ev_charging?: EvChargingMode;
   ev_power_kw?: number;
+  v2h_enabled?: boolean;
+  v2h_kwh?: number;
+  v2h_power_kw?: number;
+  v2h_schedule?: V2hSchedule;
+  v2h_cost?: number;
   boiler_kwh?: number;
   boiler_mode?: BoilerMode;
   ac_kwh?: number;
@@ -95,6 +104,9 @@ export interface ResolvedSimulationInput {
   import_price: number;
   export_price: number;
   feed_in_fee: number;
+  capacity_tariff_per_kw_year: number;
+  capacity_min_kw: number;
+  peak_shaving_kw: number;
   net_metering: NetMeteringMode;
   tariff: TariffMode;
   night_price: number;
@@ -121,6 +133,11 @@ export interface ResolvedSimulationInput {
   ev_kwh: number;
   ev_charging: EvChargingMode;
   ev_power_kw: number;
+  v2h_enabled: boolean;
+  v2h_kwh: number;
+  v2h_power_kw: number;
+  v2h_schedule: V2hSchedule;
+  v2h_cost: number;
   boiler_kwh: number;
   boiler_mode: BoilerMode;
   ac_kwh: number;
@@ -137,6 +154,15 @@ export const BATTERY: {
   powerFactorC: number;
   roundTrip: number;
 };
+
+export const V2H_ROUND_TRIP: number;
+
+export interface MonthlyPeaks {
+  peaks: number[];
+  billed: number[];
+  avgPeakKw: number;
+  avgBilledKw: number;
+}
 
 export const VERDICT: {
   years: number;
@@ -170,6 +196,10 @@ export interface DispatchResult {
   gridExported: number;
   gridToGridExport: number;
   solarToGridExport: number;
+  v2hCharged: number;
+  v2hDischarged: number;
+  v2hSolarDischarged: number;
+  v2hGridCharged: number;
   cycles: number;
   importSeries: Float64Array;
   exportSeries: Float64Array;
@@ -183,6 +213,9 @@ export interface SimulationResult {
     cost: number;
     imported: number;
     exported: number;
+    avgMonthlyPeakKw: number;
+    billedPeakKw: number;
+    capacityCost: number;
   };
   pv: {
     cost: number;
@@ -191,8 +224,24 @@ export interface SimulationResult {
     selfConsumed: number;
     exported: number;
     imported: number;
+    avgMonthlyPeakKw: number;
+    billedPeakKw: number;
+    capacityCost: number;
     selfConsumptionPct: number;
     selfSufficiencyPct: number;
+    capex: number;
+    paybackYears: number | null;
+  };
+  v2h: {
+    enabled: boolean;
+    cost: number;
+    saving: number;
+    discharged: number;
+    gridCharged: number;
+    avgMonthlyPeakKw: number;
+    billedPeakKw: number;
+    capacityCost: number;
+    peakShavingSaving: number;
     capex: number;
     paybackYears: number | null;
   };
@@ -206,6 +255,11 @@ export interface SimulationResult {
     gridExported: number;
     gridToGridExport: number;
     taxRefunded: number;
+    v2hDischarged: number;
+    avgMonthlyPeakKw: number;
+    billedPeakKw: number;
+    capacityCost: number;
+    peakShavingSaving: number;
     exported: number;
     imported: number;
     cycles: number;
@@ -266,6 +320,10 @@ export interface DispatchOptions {
   gridExport?: boolean;
   energyTax?: number;
   taxRefundOnExport?: boolean;
+  peakTargetKw?: number;
+  v2hKwh?: number;
+  v2hPowerKw?: number;
+  v2hSchedule?: V2hSchedule;
 }
 
 export interface LifetimeStream {
@@ -278,12 +336,13 @@ export interface LifetimeStream {
 export interface LifetimeProjection {
   years: number;
   pv: LifetimeStream;
+  v2h: LifetimeStream;
   battery: LifetimeStream;
   total: LifetimeStream;
 }
 
 export interface ComparisonOption {
-  id: "solar" | "smart_ev" | "solar_boiler" | "smart_heat_pump" | "battery";
+  id: "solar" | "smart_ev" | "solar_boiler" | "smart_heat_pump" | "v2h" | "battery";
   saving: number;
   capex: number;
   paybackYears: number | null;
@@ -294,6 +353,8 @@ export interface ComparisonOption {
 }
 
 export function stepPrices(input: SimulationInput): StepPrices | null;
+export function isV2hPluggedIn(day: number, hour: number, schedule?: V2hSchedule): boolean;
+export function monthlyPeaks(importSeries: ArrayLike<number>, minKw?: number): MonthlyPeaks;
 export function dailyOutdoorTemp(day: number, hemisphere?: Hemisphere): number;
 export function heatPumpCop(tempC: number): number;
 export function dailySolarCloud(day: number, hemisphere?: Hemisphere): number;
