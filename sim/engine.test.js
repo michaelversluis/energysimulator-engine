@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { simulate, buildYear, dispatch, sweepBattery, dayView, dailyOutdoorTemp, heatPumpCop, dailySolarCloud, compareOptions, DAYS, STEPS_PER_DAY } from "./engine.js";
+import { simulate, buildYear, dispatch, sweepBattery, dayView, dailyOutdoorTemp, heatPumpCop, dailySolarCloud, isDstDay, solarShape, compareOptions, projectLifetime, CURRENCIES, DAYS, STEPS_PER_DAY } from "./engine.js";
 
 const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg}: ${a} vs ${b}`);
 
@@ -426,4 +426,49 @@ test("compareOptions ranks concrete upgrades honestly by payback on the user's o
   assert.ok(ids.includes("smart_ev") && ids.includes("solar_boiler") && ids.includes("smart_heat_pump") && ids.includes("solar") && ids.includes("battery"));
   assert.equal(opts[0].id, "smart_ev", "zero-capex smart EV charging ranks #1 fastest payback");
   assert.ok(opts.find((o) => o.id === "solar_boiler").paybackYears < opts.find((o) => o.id === "battery").paybackYears, "solar boiler diverter beats battery payback");
+});
+
+test("Daylight Saving Time shifts summer sunlight +1 h into the evening and raises direct self-use", () => {
+  assert.equal(isDstDay(172, "north"), true);
+  assert.equal(isDstDay(15, "north"), false);
+  assert.equal(isDstDay(15, "south"), true);
+  assert.equal(isDstDay(172, "south"), false);
+  assert.ok(solarShape(172, 20.2, "north", "south", true) > 0, "summer evening sun still shines after 20:00 civil time with DST");
+  assert.equal(solarShape(172, 20.2, "north", "south", false), 0, "without DST sun sets at 20:00");
+  const withDst = simulate({ consumption_kwh: 3500, pv_kwp: 4, battery_kwh: 0, dst: true });
+  const noDst = simulate({ consumption_kwh: 3500, pv_kwp: 4, battery_kwh: 0, dst: false });
+  assert.ok(withDst.pv.selfConsumed > noDst.pv.selfConsumed + 20, "DST raises summer evening direct solar self-consumption");
+});
+
+test("multi-currency support scales grid-charge margin and compareOptions capex cleanly", () => {
+  assert.ok(CURRENCIES.length >= 25, "ships 25+ world currencies");
+  // In JPY (~35 JPY/kWh), a tiny 0.5 JPY spread (~0.3 cents) must NOT trigger grid charging
+  const tinyJpySpread = simulate({
+    consumption_kwh: 3500, pv_kwp: 0, battery_kwh: 10, tariff: "daynight",
+    import_price: 35, night_price: 34.5, export_price: 10, currency: "¥", battery_cost_per_kwh: 90000,
+  });
+  assert.equal(tinyJpySpread.battery.gridCharged, 0, "high-unit currency margin prevents pointless cycling on tiny spread");
+
+  const jpyOpts = compareOptions({
+    consumption_kwh: 3500, pv_kwp: 5, import_price: 35, export_price: 10, currency: "¥",
+    pv_cost_per_kwp: 165000, battery_cost_per_kwh: 90000, boiler_kwh: 1500, boiler_mode: "standard",
+  });
+  const boilerOpt = jpyOpts.find((o) => o.id === "solar_boiler");
+  assert.ok(boilerOpt && boilerOpt.capex >= 50000, `boiler diverter capex scales to JPY (got ${boilerOpt?.capex})`);
+});
+
+test("projectLifetime and subsidies model inflation, interest and panel/battery degradation", () => {
+  const base = { consumption_kwh: 3500, pv_kwp: 4, yield_kwh_per_kwp: 950, battery_kwh: 5, import_price: 0.30, export_price: 0.08 };
+  const flat = projectLifetime({ ...base, price_inflation_pct: 0, interest_pct: 0, pv_degradation_pct: 0, battery_degradation_pct: 0 });
+  const worn = projectLifetime({ ...base, price_inflation_pct: 0, interest_pct: 3, pv_degradation_pct: 0.5, battery_degradation_pct: 2.0 });
+  const infl = projectLifetime({ ...base, price_inflation_pct: 3, interest_pct: 0, pv_degradation_pct: 0.5, battery_degradation_pct: 2.0 });
+  assert.equal(flat.pv.cumulative.length, 16, "returns year 0..15");
+  assert.ok(worn.battery.netValue < flat.battery.netValue - 400, "wear and interest reduce 15-yr net battery value");
+  assert.ok(infl.total.netValue > worn.total.netValue + 1000, "electricity price inflation improves 15-yr net value");
+
+  // 21% VAT refund / subsidy reduces net capex and payback
+  const noSub = simulate(base);
+  const withSub = simulate({ ...base, subsidy_pct: 21 });
+  near(withSub.battery.capex, noSub.battery.capex * 0.79, 0.01, "21% subsidy cuts battery capex by 21%");
+  assert.ok(withSub.battery.paybackYears < noSub.battery.paybackYears - 2, "21% subsidy shortens battery payback");
 });

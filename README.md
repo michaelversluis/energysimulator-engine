@@ -55,8 +55,11 @@ For southern-hemisphere countries (Australia, New Zealand, South Africa), pass `
 Solar, tariffs & trading options:
 - `pv_orientation`: `"south"` (default) | `"east_west"` | `"flat"` | `"east"` | `"west"`
 - `solar_weather`: `true` (default, deterministic multi-day cloudiness) | `false` (smooth clear-sky)
+- `dst`: `true` (default, shifts summer solar noon +1 h for Daylight Saving Time) | `false`
+- `CURRENCIES`: 26 world currencies with automatic spread-margin and upgrade-cost scaling for high-unit currencies (JPY, HUF, PLN, SEK, NOK, INR, ...)
 - `feed_in_fee`: per-kWh export fee deducted on every exported kWh (e.g. Dutch *terugleverkosten*, works on all tariffs including annual net metering)
 - `battery_grid_export`, `energy_tax`, `tax_refund_on_export`: opt-in dynamic peak export from the battery, modelling double energy tax on grid-to-grid cycles (`tax_refund_on_export: false`) vs certified tax refund (`tax_refund_on_export: true`)
+- `subsidy_pct`, `subsidy_amount`, `price_inflation_pct`, `interest_pct`, `pv_degradation_pct`, `battery_degradation_pct` + `projectLifetime(input)`: multi-year cumulative cashflow projection and real discounted payback
 - `compareOptions(input)`: compares concrete home upgrades (smart EV charging, solar boiler diverter, smart heat-pump schedule, solar panels, best battery) ranked by payback on your own inputs
 
 Extra appliances (each defaults to `0` and is added on top of `consumption_kwh` or `measured` with realistic weather, power and surplus physics):
@@ -85,11 +88,11 @@ not a forecast; they are in `VERDICT` in `sim/engine.js`.
 For the home in the code snippet above (3,500 kWh/yr, 4 kWp solar at 950 kWh/kWp, €0.30 import, €0.08 export, €600/kWh battery):
 
 - **Grid only:** €1,050/yr
-- **With solar:** €494/yr (33% self-sufficient)
-- **Best battery size (`2.5 kWh`, €1,500):** €348/yr — saves **€146/yr** (52% self-sufficient, 10.3 yr simple payback)
+- **With solar:** €484/yr (34% self-sufficient)
+- **Best battery size (`2.5 kWh`, €1,500):** €339/yr — saves **€146/yr** (54% self-sufficient, 10.3 yr simple payback)
 - **Lifetime result after purchase, wear and interest:** **−€459** (cautious) · **+€143** (expected) · **+€554** (favourable) → **`maybe`**
 
-A `5 kWh` battery (€3,000) saves more per year (€247/yr, 66% self-sufficient), but leaves less over its life because doubling the size doubles the cost without doubling the saving.
+A `5 kWh` battery (€3,000) saves more per year (€240/yr, 66% self-sufficient), but leaves less over its life because doubling the size doubles the cost without doubling the saving.
 
 ## Known limits
 

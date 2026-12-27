@@ -13,6 +13,14 @@ export type EvChargingMode = "evening" | "night" | "daytime" | "smart";
 export type BoilerMode = "standard" | "solar" | "night";
 export type OtherLoadPattern = "constant" | "daytime" | "evening" | "summer" | "winter";
 
+export interface CurrencyInfo {
+  code: string;
+  symbol: string;
+  name: string;
+}
+
+export const CURRENCIES: CurrencyInfo[];
+
 export const APPLIANCE_PRESETS: {
   heat_pump_kwh: number;
   ev_kwh: number;
@@ -35,6 +43,7 @@ export interface SimulationInput {
   yield_kwh_per_kwp?: number;
   pv_orientation?: PvOrientation;
   solar_weather?: boolean;
+  dst?: boolean;
   battery_kwh?: number;
   import_price?: number;
   export_price?: number;
@@ -48,8 +57,16 @@ export interface SimulationInput {
   battery_grid_export?: boolean;
   energy_tax?: number;
   tax_refund_on_export?: boolean;
+  grid_charge_margin?: number | null;
   pv_cost_per_kwp?: number;
   battery_cost_per_kwh?: number;
+  subsidy_pct?: number;
+  subsidy_amount?: number;
+  price_inflation_pct?: number;
+  interest_pct?: number;
+  pv_degradation_pct?: number;
+  battery_degradation_pct?: number;
+  projection_years?: number;
   currency?: string;
   hemisphere?: Hemisphere;
   heat_pump_kwh?: number;
@@ -73,6 +90,7 @@ export interface ResolvedSimulationInput {
   yield_kwh_per_kwp: number;
   pv_orientation: PvOrientation;
   solar_weather: boolean;
+  dst: boolean;
   battery_kwh: number;
   import_price: number;
   export_price: number;
@@ -86,8 +104,16 @@ export interface ResolvedSimulationInput {
   battery_grid_export: boolean;
   energy_tax: number;
   tax_refund_on_export: boolean;
+  grid_charge_margin: number | null;
   pv_cost_per_kwp: number;
   battery_cost_per_kwh: number;
+  subsidy_pct: number;
+  subsidy_amount: number;
+  price_inflation_pct: number;
+  interest_pct: number;
+  pv_degradation_pct: number;
+  battery_degradation_pct: number;
+  projection_years: number;
   currency: string;
   hemisphere: Hemisphere;
   heat_pump_kwh: number;
@@ -236,9 +262,24 @@ export interface MonthlyRow {
 }
 
 export interface DispatchOptions {
+  margin?: number;
   gridExport?: boolean;
   energyTax?: number;
   taxRefundOnExport?: boolean;
+}
+
+export interface LifetimeStream {
+  capex: number;
+  cumulative: number[];
+  netValue: number;
+  paybackYears: number | null;
+}
+
+export interface LifetimeProjection {
+  years: number;
+  pv: LifetimeStream;
+  battery: LifetimeStream;
+  total: LifetimeStream;
 }
 
 export interface ComparisonOption {
@@ -256,7 +297,8 @@ export function stepPrices(input: SimulationInput): StepPrices | null;
 export function dailyOutdoorTemp(day: number, hemisphere?: Hemisphere): number;
 export function heatPumpCop(tempC: number): number;
 export function dailySolarCloud(day: number, hemisphere?: Hemisphere): number;
-export function solarShape(day: number, hour: number, hemisphere?: Hemisphere, orientation?: PvOrientation): number;
+export function isDstDay(day: number, hemisphere?: Hemisphere): boolean;
+export function solarShape(day: number, hour: number, hemisphere?: Hemisphere, orientation?: PvOrientation, dst?: boolean): number;
 export function buildYear(input: SimulationInput, prices?: StepPrices | null): YearSeries;
 export function dispatch(
   load: ArrayLike<number>,
@@ -272,3 +314,4 @@ export function lifetimeValue(saving: number, capex: number, years?: number): nu
 export function batteryVerdict(raw?: SimulationInput, rows?: SweepRow[]): BatteryVerdict | null;
 export function monthly(result: SimulationResult): MonthlyRow[];
 export function compareOptions(raw?: SimulationInput, precomputed?: { result?: SimulationResult | null; verdict?: BatteryVerdict | null }): ComparisonOption[];
+export function projectLifetime(raw?: SimulationInput, result?: SimulationResult | null): LifetimeProjection;

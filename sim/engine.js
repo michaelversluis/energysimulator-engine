@@ -24,6 +24,7 @@ export const DEFAULTS = {
   yield_kwh_per_kwp: 1000,
   pv_orientation: "south", // 'south' | 'east_west' | 'flat' | 'east' | 'west'
   solar_weather: true, // realistic deterministic cloudiness on solar (false = smooth clear-sky)
+  dst: true, // shift solar noon by +1 h in summer (Daylight Saving Time)
   battery_kwh: 0,
   import_price: 0.3,
   export_price: 0.08,
@@ -37,8 +38,16 @@ export const DEFAULTS = {
   battery_grid_export: false, // dynamic: allow battery to discharge spare charge back to grid at peak prices
   energy_tax: 0, // per-kWh energy tax in import_price (e.g. 0.134 in NL) for double-tax trading calculations
   tax_refund_on_export: false, // dynamic + battery_grid_export: refund energy_tax on grid-to-grid battery export
+  grid_charge_margin: null, // optional custom spread margin per kWh; auto-scales for high-unit currencies when null
   pv_cost_per_kwp: 1100,
   battery_cost_per_kwh: 600,
+  subsidy_pct: 0, // optional percentage subsidy or VAT refund on investment (e.g. 21 for 21% VAT refund)
+  subsidy_amount: 0, // optional flat subsidy subtracted from investment (battery first, then solar)
+  price_inflation_pct: 0, // annual electricity price growth (%) for multi-year cashflow projection
+  interest_pct: 0, // annual interest / financing discount rate (%) for multi-year cashflow projection
+  pv_degradation_pct: 0.5, // annual solar panel yield degradation (%)
+  battery_degradation_pct: 2.0, // annual battery capacity/saving degradation (%)
+  projection_years: 15, // horizon for projectLifetime()
   currency: "€",
   hemisphere: "north", // 'north' | 'south' (shifts seasons by half a year for AU/NZ/ZA)
   heat_pump_kwh: 0, // annual heat-pump electricity (HDD/COP cold-snap weather model)
@@ -52,6 +61,35 @@ export const DEFAULTS = {
   other_kwh: 0, // any other extra load (pool pump, spa, induction, home server, ...)
   other_pattern: "constant", // 'constant' | 'daytime' | 'evening' | 'summer' | 'winter'
 };
+
+export const CURRENCIES = [
+  { code: "EUR", symbol: "€", name: "Euro" },
+  { code: "USD", symbol: "$", name: "US Dollar" },
+  { code: "GBP", symbol: "£", name: "British Pound" },
+  { code: "CHF", symbol: "CHF", name: "Swiss Franc" },
+  { code: "SEK", symbol: "kr", name: "Swedish Krona" },
+  { code: "NOK", symbol: "kr", name: "Norwegian Krone" },
+  { code: "DKK", symbol: "kr", name: "Danish Krone" },
+  { code: "PLN", symbol: "zł", name: "Polish Złoty" },
+  { code: "CZK", symbol: "Kč", name: "Czech Koruna" },
+  { code: "HUF", symbol: "Ft", name: "Hungarian Forint" },
+  { code: "RON", symbol: "lei", name: "Romanian Leu" },
+  { code: "CAD", symbol: "C$", name: "Canadian Dollar" },
+  { code: "AUD", symbol: "A$", name: "Australian Dollar" },
+  { code: "NZD", symbol: "NZ$", name: "New Zealand Dollar" },
+  { code: "ZAR", symbol: "R", name: "South African Rand" },
+  { code: "INR", symbol: "₹", name: "Indian Rupee" },
+  { code: "JPY", symbol: "¥", name: "Japanese Yen" },
+  { code: "CNY", symbol: "¥", name: "Chinese Yuan" },
+  { code: "KRW", symbol: "₩", name: "South Korean Won" },
+  { code: "BRL", symbol: "R$", name: "Brazilian Real" },
+  { code: "MXN", symbol: "MX$", name: "Mexican Peso" },
+  { code: "TRY", symbol: "₺", name: "Turkish Lira" },
+  { code: "AED", symbol: "AED", name: "UAE Dirham" },
+  { code: "SGD", symbol: "S$", name: "Singapore Dollar" },
+  { code: "ILS", symbol: "₪", name: "Israeli Shekel" },
+  { code: "THB", symbol: "฿", name: "Thai Baht" },
+];
 
 export const APPLIANCE_PRESETS = {
   heat_pump_kwh: 3500,
@@ -470,11 +508,18 @@ function orientationFactor(x, orientation) {
   return Math.pow(s, 1.6);
 }
 
+/** Whether Daylight Saving Time shifts civil clock +1 h ahead of solar time on `day`. */
+export function isDstDay(day, hemisphere = "north") {
+  const d = seasonDay(day, hemisphere);
+  return d >= 85 && d < 298; // late March through late October (flipped in southern hemisphere)
+}
+
 /** Relative solar output (0..1) at a given day/hour, before annual normalisation. */
-export function solarShape(day, hour, hemisphere = "north", orientation = "south") {
+export function solarShape(day, hour, hemisphere = "north", orientation = "south", dst = true) {
   const len = dayLengthHours(day, hemisphere);
-  const rise = 12 - len / 2;
-  const set = 12 + len / 2;
+  const noon = dst && isDstDay(day, hemisphere) ? 13 : 12;
+  const rise = noon - len / 2;
+  const set = noon + len / 2;
   if (hour <= rise || hour >= set) return 0;
   const x = (hour - rise) / len; // 0..1
   return orientationFactor(x, orientation) * solarSeason(day, hemisphere);
@@ -488,6 +533,7 @@ export function buildYear(input, prices = null) {
   const hemi = input.hemisphere || "north";
   const orientation = input.pv_orientation || "south";
   const useWeather = input.solar_weather !== false;
+  const useDst = input.dst !== false;
 
   // Solar first so real-time PV-surplus appliances (solar boiler diverter, solar EV charger)
   // see genuine quarter-hour surplus rather than a fixed midday clock.
@@ -496,7 +542,7 @@ export function buildYear(input, prices = null) {
     const cloud = useWeather ? dailySolarCloud(d, hemi) : 1;
     for (let s = 0; s < STEPS_PER_DAY; s++) {
       const hour = s / 4 + 0.125;
-      const w = solarShape(d, hour, hemi, orientation) * cloud;
+      const w = solarShape(d, hour, hemi, orientation, useDst) * cloud;
       sun[d * STEPS_PER_DAY + s] = w;
       sunSum += w;
     }
@@ -564,6 +610,7 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
   const eff = Math.sqrt(BATTERY.roundTrip);
   const allowGridExport = !!(opts && opts.gridExport && prices && cap > 0);
   const taxRefund = allowGridExport && opts.taxRefundOnExport ? Math.max(0, Number(opts.energyTax) || 0) : 0;
+  const margin = opts && opts.margin != null ? Math.max(0, Number(opts.margin)) : GRID_CHARGE_MARGIN;
 
   let soc = minSoc, solarSoc = 0;
   let produced = 0, consumed = 0, direct = 0, charged = 0, discharged = 0, solarDischarged = 0, exported = 0, imported = 0;
@@ -619,9 +666,9 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
         if (maxSellEff > peakVal) peakVal = maxSellEff;
         highExp = q85Exp;
       }
-      arbitrage = peakVal * BATTERY.roundTrip - min > GRID_CHARGE_MARGIN;
+      arbitrage = peakVal * BATTERY.roundTrip - min > margin;
       low = arbitrage
-        ? Math.min(min + 0.25 * (max - min), q25, peakVal * BATTERY.roundTrip - GRID_CHARGE_MARGIN)
+        ? Math.min(min + 0.25 * (max - min), q25, peakVal * BATTERY.roundTrip - margin)
         : -Infinity; // flat day: behave like the flat model
     }
     const cheap = prices ? prices.imp[i] <= low : false;
@@ -681,8 +728,8 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
       const spareSoc = Math.max(0, soc - keepSoc);
       if (remPower > 0 && spareSoc > 1e-9) {
         const gridSoc = Math.max(0, (soc - minSoc) - solarSoc);
-        const canSellGrid = gridSoc > 1e-9 && (prices.exp[i] + taxRefund) * BATTERY.roundTrip - dayMinImp > GRID_CHARGE_MARGIN;
-        const canSellSolar = solarSoc > 1e-9 && prices.exp[i] * BATTERY.roundTrip - Math.max(0, dayMinExp) > GRID_CHARGE_MARGIN;
+        const canSellGrid = gridSoc > 1e-9 && (prices.exp[i] + taxRefund) * BATTERY.roundTrip - dayMinImp > margin;
+        const canSellSolar = solarSoc > 1e-9 && prices.exp[i] * BATTERY.roundTrip - Math.max(0, dayMinExp) > margin;
         const sellableSoc = (canSellGrid ? gridSoc : 0) + (canSellSolar ? solarSoc : 0);
         const takeSoc = Math.min(spareSoc, sellableSoc, remPower / eff);
         if (takeSoc > 1e-9) {
@@ -729,6 +776,25 @@ function costOf(imported, exported, input) {
   return imported * input.import_price - exported * (input.export_price - fee);
 }
 
+function netCapex(input) {
+  const subPct = Math.max(0, Math.min(100, Number(input.subsidy_pct) || 0)) / 100;
+  const subAmt = Math.max(0, Number(input.subsidy_amount) || 0);
+  const rawPv = (input.pv_kwp || 0) * (input.pv_cost_per_kwp || 0);
+  const rawBat = (input.battery_kwh || 0) * (input.battery_cost_per_kwh || 0);
+  let pvCapex = rawPv * (1 - subPct);
+  let batCapex = rawBat * (1 - subPct);
+  if (subAmt > 0) {
+    if (batCapex > 0) {
+      const batSub = Math.min(batCapex, subAmt);
+      batCapex -= batSub;
+      pvCapex = Math.max(0, pvCapex - (subAmt - batSub));
+    } else {
+      pvCapex = Math.max(0, pvCapex - subAmt);
+    }
+  }
+  return { pvCapex, batCapex };
+}
+
 /** Run the three scenarios the page compares. */
 export function simulate(raw) {
   const input = { ...DEFAULTS, ...raw };
@@ -738,10 +804,19 @@ export function simulate(raw) {
   // with measured solar the "before" picture is the home as measured, not a home without panels
   const zeroSun = measuredSun || new Float64Array(load.length);
 
-  const dispatchOpts = input.battery_grid_export && input.tariff === "dynamic" && prices
-    ? { gridExport: true, energyTax: Math.max(0, Number(input.energy_tax) || 0), taxRefundOnExport: !!input.tax_refund_on_export }
+  // Auto-scale grid-charge margin for high-unit currencies (JPY, HUF, PLN, SEK, INR, ...)
+  const margin = input.grid_charge_margin != null
+    ? Math.max(0, Number(input.grid_charge_margin))
+    : (input.import_price > 1 ? input.import_price * 0.1 : GRID_CHARGE_MARGIN);
+  const dispatchOpts = prices
+    ? {
+        margin,
+        gridExport: !!(input.battery_grid_export && input.tariff === "dynamic"),
+        energyTax: Math.max(0, Number(input.energy_tax) || 0),
+        taxRefundOnExport: !!input.tax_refund_on_export,
+      }
     : null;
-  const taxRefund = dispatchOpts && dispatchOpts.taxRefundOnExport ? dispatchOpts.energyTax : 0;
+  const taxRefund = dispatchOpts && dispatchOpts.gridExport && dispatchOpts.taxRefundOnExport ? dispatchOpts.energyTax : 0;
 
   const base = dispatch(load, zeroSun, 0, prices);
   const pvOnly = dispatch(load, sun, 0, prices);
@@ -752,8 +827,7 @@ export function simulate(raw) {
   const costPv = cost(pvOnly);
   const costPvBat = cost(pvBat);
 
-  const pvCapex = input.pv_kwp * input.pv_cost_per_kwp;
-  const batCapex = input.battery_kwh * input.battery_cost_per_kwh;
+  const { pvCapex, batCapex } = netCapex(input);
 
   const savingPv = costBase - costPv;
   const savingBat = costPv - costPvBat;
@@ -856,13 +930,14 @@ export function lifetimeValue(saving, capex, years = VERDICT.years) {
  * `rows` = sweepBattery(raw), passed in when the caller already has it.
  */
 export function batteryVerdict(raw, rows = sweepBattery(raw)) {
-  const cost = { ...DEFAULTS, ...raw }.battery_cost_per_kwh;
+  const input = { ...DEFAULTS, ...raw };
   let best = null;
   for (const r of rows) {
     if (!(r.kwh > 0)) continue;
-    const value = lifetimeValue(r.saving, r.kwh * cost);
+    const capex = netCapex({ ...input, battery_kwh: r.kwh }).batCapex;
+    const value = lifetimeValue(r.saving, capex);
     if (!best || (Number.isFinite(value) && (!Number.isFinite(best.expected) || value > best.expected))) {
-      best = { ...r, capex: r.kwh * cost, expected: value };
+      best = { ...r, capex, expected: value };
     }
   }
   if (!best) return null;
@@ -908,6 +983,10 @@ export function compareOptions(raw, { result = null, verdict = null } = {}) {
   const noBatCost = baseSim.pv.cost;
   const options = [];
 
+  const unitScale = input.battery_cost_per_kwh > 0 ? input.battery_cost_per_kwh / 600 : 1;
+  const minSaving = 10 * unitScale;
+  const round10 = (v) => Math.max(10, Math.round(v / 10) * 10);
+
   if (input.pv_kwp > 0 && !baseSim.measuredSolar) {
     options.push({
       id: "solar",
@@ -921,23 +1000,23 @@ export function compareOptions(raw, { result = null, verdict = null } = {}) {
     const targetMode = input.tariff === "dynamic" ? "smart" : (input.pv_kwp > 0 ? "daytime" : "smart");
     const alt = simulate({ ...input, battery_kwh: 0, ev_charging: targetMode });
     const saving = Math.max(0, noBatCost - alt.pv.cost);
-    if (saving > 10) {
+    if (saving > minSaving) {
       options.push({ id: "smart_ev", saving, capex: 0, paybackYears: 0, mode: targetMode });
     }
   }
   if (input.boiler_kwh > 0 && input.boiler_mode !== "solar" && input.pv_kwp > 0) {
     const alt = simulate({ ...input, battery_kwh: 0, boiler_mode: "solar" });
     const saving = Math.max(0, noBatCost - alt.pv.cost);
-    const capex = 400;
-    if (saving > 10) {
+    const capex = round10(400 * unitScale);
+    if (saving > minSaving) {
       options.push({ id: "solar_boiler", saving, capex, paybackYears: capex / saving });
     }
   }
   if (input.heat_pump_kwh > 0 && input.heat_pump_type === "all_electric") {
     const alt = simulate({ ...input, battery_kwh: 0, heat_pump_type: "smart" });
     const saving = Math.max(0, noBatCost - alt.pv.cost);
-    const capex = 150;
-    if (saving > 10) {
+    const capex = round10(150 * unitScale);
+    if (saving > minSaving) {
       options.push({ id: "smart_heat_pump", saving, capex, paybackYears: capex / saving });
     }
   }
@@ -958,4 +1037,60 @@ export function compareOptions(raw, { result = null, verdict = null } = {}) {
     return pa - pb;
   });
   return options;
+}
+
+/**
+ * Multi-year cumulative cashflow projection including electricity price inflation,
+ * financing/discount interest rate, panel degradation, battery degradation, and subsidies.
+ */
+export function projectLifetime(raw, result = null) {
+  const input = { ...DEFAULTS, ...raw };
+  const r = result || simulate(input);
+  const years = Math.max(1, Math.min(30, Math.round(Number(input.projection_years) || 15)));
+  const infl = (Number(input.price_inflation_pct) || 0) / 100;
+  const intr = Math.max(0, Number(input.interest_pct) || 0) / 100;
+  const pvDeg = Math.max(0, Math.min(20, Number(input.pv_degradation_pct) || 0)) / 100;
+  const batDeg = Math.max(0, Math.min(20, Number(input.battery_degradation_pct) || 0)) / 100;
+
+  const projectStream = (capex, savingY1, deg) => {
+    const cumulative = [-capex];
+    let cum = -capex;
+    let paybackYears = capex <= 0 && savingY1 > 0 ? 0 : null;
+    for (let y = 1; y <= 40; y++) {
+      const prev = cum;
+      const flow = (savingY1 * Math.pow(1 - deg, y - 1) * Math.pow(1 + infl, y - 1)) / Math.pow(1 + intr, y);
+      cum += flow;
+      if (y <= years) cumulative.push(cum);
+      if (paybackYears === null && prev < 0 && cum >= 0 && flow > 0) {
+        paybackYears = (y - 1) + (-prev) / flow;
+      }
+    }
+    return { capex, cumulative, netValue: cumulative[years], paybackYears };
+  };
+
+  const pv = projectStream(r.pv.capex, r.pv.saving, pvDeg);
+  const battery = projectStream(r.battery.capex, r.battery.saving, batDeg);
+
+  // Combined solar + battery stream sums the two separately degraded streams accurately
+  const totalCapex = r.pv.capex + r.battery.capex;
+  const totalCum = [-totalCapex];
+  let tCum = -totalCapex;
+  let totalPb = totalCapex <= 0 && (r.pv.saving + r.battery.saving) > 0 ? 0 : null;
+  for (let y = 1; y <= 40; y++) {
+    const prev = tCum;
+    const fPv = (r.pv.saving * Math.pow(1 - pvDeg, y - 1) * Math.pow(1 + infl, y - 1)) / Math.pow(1 + intr, y);
+    const fBat = (r.battery.saving * Math.pow(1 - batDeg, y - 1) * Math.pow(1 + infl, y - 1)) / Math.pow(1 + intr, y);
+    const flow = fPv + fBat;
+    tCum += flow;
+    if (y <= years) totalCum.push(tCum);
+    if (totalPb === null && prev < 0 && tCum >= 0 && flow > 0) {
+      totalPb = (y - 1) + (-prev) / flow;
+    }
+  }
+  return {
+    years,
+    pv,
+    battery,
+    total: { capex: totalCapex, cumulative: totalCum, netValue: totalCum[years], paybackYears: totalPb },
+  };
 }
