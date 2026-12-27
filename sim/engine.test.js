@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { simulate, buildYear, dispatch, sweepBattery, dayView, monthlyPeaks, isV2hPluggedIn, dailyOutdoorTemp, heatPumpCop, dailySolarCloud, isDstDay, solarShape, compareOptions, projectLifetime, CURRENCIES, DAYS, STEPS_PER_DAY } from "./engine.js";
+import { simulate, buildYear, dispatch, sweepBattery, dayView, monthlyPeaks, isV2hPluggedIn, resolveLocalTemp, dailyOutdoorTemp, heatPumpCop, dailySolarCloud, isDstDay, solarShape, compareOptions, projectLifetime, CURRENCIES, DAYS, STEPS_PER_DAY } from "./engine.js";
 
 const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg}: ${a} vs ${b}`);
 
@@ -534,4 +534,35 @@ test("V2H models plugged-in schedule, avoids double-counting stationary battery,
   // compareOptions suggests V2H for EV owners who haven't enabled it yet
   const opts = compareOptions({ ...home, v2h_enabled: false });
   assert.ok(opts.some((o) => o.id === "v2h"), "compareOptions includes V2H for EV owners");
+});
+
+test("second roof plane (pv2_kwp) and local_solar / local_temp weather arrays work cleanly", () => {
+  // Two-plane roof: 3 kWp East + 3 kWp West yields 6,000 kWh total and shifts morning/evening sun vs pure South
+  const south6 = simulate({ consumption_kwh: 3500, pv_kwp: 6, pv_orientation: "south", yield_kwh_per_kwp: 1000, battery_kwh: 0 });
+  const split6 = simulate({ consumption_kwh: 3500, pv_kwp: 3, pv_orientation: "east", pv2_kwp: 3, pv2_orientation: "west", yield_kwh_per_kwp: 1000, battery_kwh: 0 });
+  near(split6.pv.produced, 6000, 1, "two roof planes sum to exact total kWh");
+  near(split6.pv.capex, south6.pv.capex, 0.01, "two roof planes include both planes in solar capex");
+  assert.ok(split6.pv.selfConsumed > south6.pv.selfConsumed, "East + West split lifts direct self-consumption over pure South");
+
+  // Local irradiance & outdoor temperature arrays (8760 hourly values)
+  const localSolar = new Float64Array(8760);
+  const coldLocalT = new Float64Array(8760);
+  for (let d = 0; d < 365; d++) {
+    for (let h = 0; h < 24; h++) {
+      localSolar[d * 24 + h] = h >= 8 && h <= 16 ? 500 * Math.sin(Math.PI * (h - 7) / 10) : 0;
+      // Cold Jan/Feb snap (-6 °C) vs mild rest of year (14 °C)
+      coldLocalT[d * 24 + h] = d < 31 ? -6 : 14;
+    }
+  }
+  const dailyT = resolveLocalTemp(coldLocalT);
+  near(dailyT[0], -6, 0.01, "resolveLocalTemp averages hourly temperatures per day");
+  const rLoc = simulate({
+    consumption_kwh: 3500, pv_kwp: 4, yield_kwh_per_kwp: 1000, battery_kwh: 5,
+    heat_pump_kwh: 3500, local_solar: localSolar, local_temp: coldLocalT,
+  });
+  near(rLoc.pv.produced, 4000, 1, "local_solar normalises to exact annual PV yield");
+  // January must absorb a huge share of the heat-pump load due to the -6 °C local cold snap
+  const janLoad = rLoc.series.load.subarray(0, 31 * 96).reduce((a, b) => a + b, 0);
+  const julLoad = rLoc.series.load.subarray(181 * 96, 212 * 96).reduce((a, b) => a + b, 0);
+  assert.ok(janLoad > julLoad * 3, `local cold snap concentrates heat pump load in Jan (${janLoad.toFixed(0)} vs ${julLoad.toFixed(0)} kWh)`);
 });

@@ -4,6 +4,7 @@
 //   node scripts/fetch-prices.mjs 2025 NL AU      (selected)
 // Sources (all public, no account or API key, reuse allowed with attribution):
 //   - Europe: Energy-Charts (Fraunhofer ISE), day-ahead, CC BY 4.0.
+//   - Nordic (DK, SE, NO): Energinet Energi Data Service (Elspotprices + DayAheadPrices), CC BY 4.0.
 //   - GB: not published (Elexon market index = third-party EPEX/Nord Pool data, outside the open licence).
 //   - AU: AEMO aggregated price and demand data, NSW1 regional reference price (5-minute),
 //         AEMO copyright permissions (any purpose, with attribution).
@@ -63,6 +64,45 @@ async function energyCharts(zone, year) {
     await sleep(PAUSE_MS);
   }
   return months;
+}
+
+// ---- Energinet Energi Data Service (Nordic: DK1, SE3, NO2 — CC BY 4.0) -----------------
+
+/** Parse Energinet Elspotprices (<= Sep 2025) or DayAheadPrices (>= Oct 2025) JSON records. */
+export function parseEnerginet(records, field = "SpotPriceEUR", altField = "DayAheadPriceEUR", fx = 1) {
+  const unix_seconds = [], price = [];
+  for (const r of records || []) {
+    const ts = r.HourUTC || r.TimeUTC;
+    const raw = r[field] ?? r[altField];
+    if (!ts || raw === null || raw === undefined) continue;
+    const ms = Date.parse(ts.endsWith("Z") ? ts : ts + "Z");
+    const v = Number(raw);
+    if (!Number.isFinite(ms) || !Number.isFinite(v)) continue;
+    unix_seconds.push(ms / 1000);
+    price.push(v * fx);
+  }
+  return { unix_seconds, price };
+}
+
+async function energinet(area, year, { field = "SpotPriceEUR", altField = "DayAheadPriceEUR", fx = 1 } = {}) {
+  const filter = encodeURIComponent(JSON.stringify({ PriceArea: [area] }));
+  const out = [];
+  // Energinet retired Elspotprices on 2025-10-01 and moved to 15-min DayAheadPrices.
+  if (year <= 2025) {
+    const end1 = year < 2025 ? `${year + 1}-01-01T01:00` : "2025-10-01T00:00";
+    const url1 = `https://api.energidataservice.dk/dataset/Elspotprices?start=${year - 1}-12-31T22:00&end=${end1}&filter=${filter}&limit=20000`;
+    const j1 = JSON.parse(await getWithRetry(url1, { label: `EDS ${area} Elspot`, ok: (t) => t.startsWith("{"), baseWait: 30_000 }));
+    out.push(parseEnerginet(j1.records, field, altField, fx));
+    await sleep(5_000);
+  }
+  if (year >= 2025) {
+    const start2 = year === 2025 ? "2025-10-01T00:00" : `${year - 1}-12-31T22:00`;
+    const url2 = `https://api.energidataservice.dk/dataset/DayAheadPrices?start=${start2}&end=${year + 1}-01-01T01:00&filter=${filter}&limit=50000`;
+    const j2 = JSON.parse(await getWithRetry(url2, { label: `EDS ${area} DayAhead`, ok: (t) => t.startsWith("{"), baseWait: 30_000 }));
+    out.push(parseEnerginet(j2.records, altField, field, fx));
+    await sleep(5_000);
+  }
+  return out;
 }
 
 // ---- Elexon BMRS (Great Britain) -------------------------------------------------------
@@ -173,10 +213,19 @@ const EC = {
   credit: () => "Energy-Charts (Fraunhofer ISE), CC BY 4.0",
   utcOffset: 1, currency: "EUR", kind: "day-ahead",
 };
+const EDS = {
+  source: "Energinet Energi Data Service (Elspotprices / DayAheadPrices)",
+  license: "CC BY 4.0",
+  credit: () => "Energinet (energidataservice.dk), CC BY 4.0",
+  utcOffset: 1,
+};
 // GB (Elexon Market Index Data) is deliberately not listed: the BMRS open licence
 // excludes third-party rights, and the market index comes from EPEX SPOT / Nord Pool.
 export const SOURCES = {
   ...Object.fromEntries(Object.entries(ZONES).map(([cc, zone]) => [cc, { ...EC, zone, fetch: (y) => energyCharts(zone, y) }])),
+  DK: { ...EDS, zone: "DK1 (West Denmark)", currency: "DKK", kind: "day-ahead", fetch: (y) => energinet("DK1", y, { field: "SpotPriceDKK", altField: "DayAheadPriceDKK", fx: 1 }) },
+  SE: { ...EDS, zone: "SE3 (Central Sweden)", currency: "SEK", kind: "day-ahead (EUR→SEK at 2025 avg 11.05)", fetch: (y) => energinet("SE3", y, { fx: 11.05 }) },
+  NO: { ...EDS, zone: "NO2 (South Norway)", currency: "NOK", kind: "day-ahead (EUR→NOK at 2025 avg 11.65)", fetch: (y) => energinet("NO2", y, { fx: 11.65 }) },
   AU: {
     zone: "NSW1 (New South Wales)", utcOffset: 10, currency: "AUD", kind: "NEM regional reference price, 5-minute",
     source: "AEMO (Australian Energy Market Operator), aggregated price and demand data, region NSW1",

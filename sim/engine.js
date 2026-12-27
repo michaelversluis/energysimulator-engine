@@ -23,6 +23,10 @@ export const DEFAULTS = {
   pv_kwp: 4,
   yield_kwh_per_kwp: 1000,
   pv_orientation: "south", // 'south' | 'east_west' | 'flat' | 'east' | 'west'
+  pv2_kwp: 0, // optional second roof plane capacity in kWp (e.g. garage or west face)
+  pv2_orientation: "west", // 'south' | 'east_west' | 'flat' | 'east' | 'west'
+  local_solar: null, // optional 8760 hourly local solar irradiance array (e.g. NASA POWER ALLSKY_SFC_SW_DWN)
+  local_temp: null, // optional 365 daily or 8760 hourly local outdoor temperature array (°C)
   solar_weather: true, // realistic deterministic cloudiness on solar (false = smooth clear-sky)
   dst: true, // shift solar noon by +1 h in summer (Daylight Saving Time)
   battery_kwh: 0,
@@ -280,15 +284,43 @@ function mildWinterSeason(day, hemisphere = "north") {
   return 1 + 0.1 * Math.cos((2 * Math.PI * (d - 15)) / DAYS);
 }
 // Heating Degree Days weighted by temperature-dependent COP (cold snaps drive sharp electrical spikes).
-function heatingElectricWeight(day, hemisphere = "north") {
-  const t = dailyOutdoorTemp(day, hemisphere);
+function heatingElectricWeight(day, hemisphere = "north", tempFn = null) {
+  const t = tempFn ? tempFn(day) : dailyOutdoorTemp(day, hemisphere);
   return Math.max(0, 15.5 - t) / heatPumpCop(t);
 }
 // Cooling Degree Days: active only on warm/hot summer days and heatwaves.
-function coolingWeight(day, hemisphere = "north") {
-  return Math.pow(Math.max(0, dailyOutdoorTemp(day, hemisphere) - 18.5), 1.4);
+function coolingWeight(day, hemisphere = "north", tempFn = null) {
+  const t = tempFn ? tempFn(day) : dailyOutdoorTemp(day, hemisphere);
+  return Math.pow(Math.max(0, t - 18.5), 1.4);
 }
 const flatSeason = () => 1;
+
+/** Convert an optional 365-day or 8760-hour local outdoor temperature array into 365 daily means (°C). */
+export function resolveLocalTemp(localTemp) {
+  if (!localTemp || !localTemp.length) return null;
+  if (localTemp.length >= DAYS * 24) {
+    const out = new Float64Array(DAYS);
+    for (let d = 0; d < DAYS; d++) {
+      let s = 0, cnt = 0;
+      const off = d * 24;
+      for (let h = 0; h < 24; h++) {
+        const v = Number(localTemp[off + h]);
+        if (Number.isFinite(v) && v > -90 && v < 70) { s += v; cnt++; }
+      }
+      out[d] = cnt > 0 ? s / cnt : 10;
+    }
+    return out;
+  }
+  if (localTemp.length >= DAYS) {
+    const out = new Float64Array(DAYS);
+    for (let d = 0; d < DAYS; d++) {
+      const v = Number(localTemp[d]);
+      out[d] = Number.isFinite(v) && v > -90 && v < 70 ? v : 10;
+    }
+    return out;
+  }
+  return null;
+}
 
 function addApplianceLoad(target, annualKwh, hourlyShape, seasonFn, hemisphere) {
   if (!(annualKwh > 0)) return;
@@ -377,7 +409,7 @@ function addWeightedDay(load, baseIdx, kwh, shape24) {
   for (let s = 0; s < STEPS_PER_DAY; s++) load[baseIdx + s] += shape24[s >> 2] * scale;
 }
 
-function addHeatPumpLoad(load, annualKwh, type, prices, tariff, hemi) {
+function addHeatPumpLoad(load, annualKwh, type, prices, tariff, hemi, tempFn = null) {
   if (!(annualKwh > 0)) return;
   const isHybrid = type === "hybrid";
   const isSmart = type === "smart";
@@ -385,7 +417,7 @@ function addHeatPumpLoad(load, annualKwh, type, prices, tariff, hemi) {
   const dhwW = new Float64Array(DAYS);
   let heatSum = 0, dhwSum = 0;
   for (let d = 0; d < DAYS; d++) {
-    const t = dailyOutdoorTemp(d, hemi);
+    const t = tempFn ? tempFn(d) : dailyOutdoorTemp(d, hemi);
     const w = Math.max(0, 15.5 - t) / heatPumpCop(t);
     // Hybrid heat pump hands freezing peaks off to the gas boiler smoothly between 4 °C and 1 °C.
     const frac = isHybrid ? Math.max(0, Math.min(1, (t - 1) / 3)) : 1;
@@ -569,6 +601,47 @@ export function solarShape(day, hour, hemisphere = "north", orientation = "south
   return orientationFactor(x, orientation) * solarSeason(day, hemisphere);
 }
 
+function addRoofPlane(sun, kwp, yieldPerKwp, orientation, hemi, useWeather, useDst, localSolar) {
+  if (!(kwp > 0)) return;
+  const n = DAYS * STEPS_PER_DAY;
+  const annualPv = kwp * yieldPerKwp;
+  const plane = new Float64Array(n);
+  let sum = 0;
+  const hasLocal = !!(localSolar && localSolar.length >= DAYS * 24);
+  for (let d = 0; d < DAYS; d++) {
+    const cloud = useWeather ? dailySolarCloud(d, hemi) : 1;
+    const len = dayLengthHours(d, hemi);
+    const noon = useDst && isDstDay(d, hemi) ? 13 : 12;
+    const rise = noon - len / 2, set = noon + len / 2;
+    for (let s = 0; s < STEPS_PER_DAY; s++) {
+      let w = 0;
+      if (hasLocal) {
+        const hIdx = d * 24 + (s >> 2);
+        const cur = Math.max(0, Number(localSolar[hIdx]) || 0);
+        const nxt = Math.max(0, Number(localSolar[Math.min(DAYS * 24 - 1, hIdx + 1)]) || 0);
+        const frac = (s & 3) * 0.25;
+        w = cur + (nxt - cur) * frac;
+        if (w > 0 && orientation !== "flat") {
+          const hour = s / 4 + 0.125;
+          if (hour > rise && hour < set) {
+            const x = (hour - rise) / len;
+            const flatW = orientationFactor(x, "flat");
+            const oriRatio = flatW > 0.05 ? Math.max(0.35, Math.min(2.0, orientationFactor(x, orientation) / flatW)) : 1;
+            w *= oriRatio;
+          }
+        }
+      } else {
+        const hour = s / 4 + 0.125;
+        w = solarShape(d, hour, hemi, orientation, useDst) * cloud;
+      }
+      plane[d * STEPS_PER_DAY + s] = w;
+      sum += w;
+    }
+  }
+  const scale = sum > 0 ? annualPv / sum : 0;
+  for (let i = 0; i < n; i++) sun[i] += plane[i] * scale;
+}
+
 /** Build the year as arrays of kWh per 15-minute step. */
 export function buildYear(input, prices = null) {
   const n = DAYS * STEPS_PER_DAY;
@@ -578,22 +651,12 @@ export function buildYear(input, prices = null) {
   const orientation = input.pv_orientation || "south";
   const useWeather = input.solar_weather !== false;
   const useDst = input.dst !== false;
+  const yieldKwh = input.yield_kwh_per_kwp ?? DEFAULTS.yield_kwh_per_kwp;
 
   // Solar first so real-time PV-surplus appliances (solar boiler diverter, solar EV charger)
   // see genuine quarter-hour surplus rather than a fixed midday clock.
-  let sunSum = 0;
-  for (let d = 0; d < DAYS; d++) {
-    const cloud = useWeather ? dailySolarCloud(d, hemi) : 1;
-    for (let s = 0; s < STEPS_PER_DAY; s++) {
-      const hour = s / 4 + 0.125;
-      const w = solarShape(d, hour, hemi, orientation, useDst) * cloud;
-      sun[d * STEPS_PER_DAY + s] = w;
-      sunSum += w;
-    }
-  }
-  const annualPv = (input.pv_kwp || 0) * (input.yield_kwh_per_kwp ?? DEFAULTS.yield_kwh_per_kwp);
-  const sunScale = sunSum > 0 ? annualPv / sunSum : 0;
-  for (let i = 0; i < n; i++) sun[i] *= sunScale;
+  addRoofPlane(sun, input.pv_kwp || 0, yieldKwh, orientation, hemi, useWeather, useDst, input.local_solar);
+  addRoofPlane(sun, Math.max(0, Number(input.pv2_kwp) || 0), yieldKwh, input.pv2_orientation || "west", hemi, useWeather, useDst, input.local_solar);
 
   // A home that already has solar and uploads both sides of its meter: the measured export is the
   // surplus that is really there (after its own use). It goes into "sun" as is; pv_kwp then means
@@ -627,13 +690,17 @@ export function buildYear(input, prices = null) {
   const tariff = input.tariff || "flat";
   const hasFlexible = (input.heat_pump_kwh > 0 && input.heat_pump_type === "smart") || input.boiler_kwh > 0 || input.ev_kwh > 0;
   const stepP = hasFlexible ? (prices || stepPrices(input)) : null;
+  const localDailyT = resolveLocalTemp(input.local_temp);
+  const tempFn = localDailyT ? (d) => localDailyT[d] : null;
+  const coolFn = (d, h) => coolingWeight(d, h, tempFn);
+  const heatFn = (d, h) => heatingElectricWeight(d, h, tempFn);
 
-  addHeatPumpLoad(load, input.heat_pump_kwh, input.heat_pump_type || "all_electric", stepP, tariff, hemi);
-  addApplianceLoad(load, input.ac_kwh, AC_SHAPE, coolingWeight, hemi);
+  addHeatPumpLoad(load, input.heat_pump_kwh, input.heat_pump_type || "all_electric", stepP, tariff, hemi, tempFn);
+  addApplianceLoad(load, input.ac_kwh, AC_SHAPE, coolFn, hemi);
   if (input.other_kwh > 0) {
     const pat = input.other_pattern || "constant";
     const shape = pat === "daytime" ? EV_SHAPES.daytime : pat === "evening" ? EV_SHAPES.evening : pat === "summer" ? AC_SHAPE : CONSTANT_SHAPE;
-    const seas = pat === "summer" ? coolingWeight : pat === "winter" ? heatingElectricWeight : flatSeason;
+    const seas = pat === "summer" ? coolFn : pat === "winter" ? heatFn : flatSeason;
     addApplianceLoad(load, input.other_kwh, shape, seas, hemi);
   }
   addBoilerLoad(load, sun, input.boiler_kwh, input.boiler_mode || "standard", stepP, tariff, input.night_from ?? 23, input.night_to ?? 7, hemi);
@@ -960,7 +1027,7 @@ function costOf(imported, exported, input) {
 function netCapex(input) {
   const subPct = Math.max(0, Math.min(100, Number(input.subsidy_pct) || 0)) / 100;
   const subAmt = Math.max(0, Number(input.subsidy_amount) || 0);
-  const rawPv = (input.pv_kwp || 0) * (input.pv_cost_per_kwp || 0);
+  const rawPv = ((input.pv_kwp || 0) + Math.max(0, Number(input.pv2_kwp) || 0)) * (input.pv_cost_per_kwp || 0);
   const rawBat = (input.battery_kwh || 0) * (input.battery_cost_per_kwh || 0);
   let pvCapex = rawPv * (1 - subPct);
   let batCapex = rawBat * (1 - subPct);
@@ -1249,13 +1316,14 @@ export function compareOptions(raw, { result = null, verdict = null } = {}) {
   const minSaving = 10 * unitScale;
   const round10 = (v) => Math.max(10, Math.round(v / 10) * 10);
 
-  if (input.pv_kwp > 0 && !baseSim.measuredSolar) {
+  const totalPvKwp = (input.pv_kwp || 0) + Math.max(0, Number(input.pv2_kwp) || 0);
+  if (totalPvKwp > 0 && !baseSim.measuredSolar) {
     options.push({
       id: "solar",
       saving: baseSim.pv.saving,
       capex: baseSim.pv.capex,
       paybackYears: baseSim.pv.paybackYears,
-      kwp: input.pv_kwp,
+      kwp: totalPvKwp,
     });
   }
   if (input.ev_kwh > 0 && (input.ev_charging === "evening" || input.ev_charging === "night")) {

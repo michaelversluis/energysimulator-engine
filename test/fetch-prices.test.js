@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { parseAemo, parseCaiso, parseElexon, toHourly, yearSeries, SOURCES } from "../scripts/fetch-prices.mjs";
+import { parseAemo, parseCaiso, parseElexon, parseEnerginet, toHourly, yearSeries, SOURCES } from "../scripts/fetch-prices.mjs";
 
 test("AEMO: 5-minute interval-ending AEST stamps land in the right local hour", () => {
   const csv = "REGION,SETTLEMENTDATE,TOTALDEMAND,RRP,PERIODTYPE\n" +
@@ -29,6 +29,19 @@ test("Elexon: half-hours without traded volume are skipped", () => {
   ];
   const s = yearSeries(toHourly([parseElexon(rows)]), 2025, 0);
   assert.equal(s[0], 0.08);
+});
+
+test("Energinet: merges hourly Elspotprices and 15-min DayAheadPrices into UTC+1 hours", () => {
+  const ds1 = parseEnerginet([
+    { HourUTC: "2024-12-31T23:00:00", SpotPriceDKK: 745 }, // 2025-01-01 00:00 CET
+  ], "SpotPriceDKK", "DayAheadPriceDKK", 1);
+  const ds2 = parseEnerginet([
+    { TimeUTC: "2025-01-01T00:00:00", DayAheadPriceDKK: 600 },
+    { TimeUTC: "2025-01-01T00:15:00", DayAheadPriceDKK: 800 },
+  ], "DayAheadPriceDKK", "SpotPriceDKK", 1);
+  const s = yearSeries(toHourly([ds1, ds2]), 2025, 1);
+  assert.equal(s[0], 0.745);
+  assert.equal(s[1], 0.7);
 });
 
 test("only openly licensed countries are fetched (no ES, no GB)", () => {
