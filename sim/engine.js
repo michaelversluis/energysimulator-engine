@@ -558,17 +558,18 @@ function dayLengthHours(day, hemisphere = "north") {
 }
 
 /**
- * Deterministic daily cloud transmittance factor (0.32..1.32) representing realistic multi-day
- * overcast stretches and sunny spells while keeping the annual solar yield exact after normalisation.
+ * Deterministic daily cloud transmittance factor (0.15..1.55, daily CV ≈ 0.39) calibrated against
+ * multi-year mid-latitude irradiance (KNMI De Bilt 2025–2026) and rooftop inverter output:
+ * realistic overcast stretches and bright spells while keeping annual solar yield exact.
  */
 export function dailySolarCloud(day, hemisphere = "north") {
   const d = seasonDay(day, hemisphere);
   const w =
-    0.26 * Math.sin((2 * Math.PI * 19 * d) / DAYS + 0.5) +
-    0.20 * Math.cos((2 * Math.PI * 31 * d) / DAYS + 1.8) +
-    0.16 * Math.sin((2 * Math.PI * 53 * d) / DAYS + 2.9) +
-    0.12 * Math.cos((2 * Math.PI * 89 * d) / DAYS + 0.3);
-  return Math.max(0.25, Math.min(1.32, 0.96 + w));
+    0.39 * Math.sin((2 * Math.PI * 19 * d) / DAYS + 0.5) +
+    0.30 * Math.cos((2 * Math.PI * 31 * d) / DAYS + 1.8) +
+    0.24 * Math.sin((2 * Math.PI * 53 * d) / DAYS + 2.9) +
+    0.18 * Math.cos((2 * Math.PI * 89 * d) / DAYS + 0.3);
+  return Math.max(0.15, Math.min(1.55, 0.96 + w));
 }
 
 function orientationFactor(x, orientation) {

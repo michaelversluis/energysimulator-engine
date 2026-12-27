@@ -372,10 +372,14 @@ test("roof orientations reshape solar curves and cloudiness adds realistic day-t
   assert.ok(rEw.pv.selfConsumed > rSouth.pv.selfConsumed + 50, "east-west boosts direct solar self-consumption");
   assert.ok(rWest.pv.selfConsumed > rSouth.pv.selfConsumed + 40, "west-facing panels boost evening self-consumption vs south");
 
-  // Realistic cloudiness creates cloudy vs sunny summer days while conserving yearly kWh
+  // Realistic cloudiness creates cloudy vs sunny summer days with mid-latitude day-to-day CV ~0.35–0.45
   let minJun = Infinity, maxJun = 0;
   for (let d = 152; d < 182; d++) { const s = daySum(south, d); minJun = Math.min(minJun, s); maxJun = Math.max(maxJun, s); }
   assert.ok(maxJun > 2.2 * minJun, "June has realistic sunny vs cloudy day variation");
+  const cloudVals = Array.from({ length: DAYS }, (_, d) => dailySolarCloud(d));
+  const cMean = cloudVals.reduce((a, b) => a + b, 0) / DAYS;
+  const cCv = Math.sqrt(cloudVals.reduce((a, b) => a + (b - cMean) ** 2, 0) / DAYS) / cMean;
+  assert.ok(cCv >= 0.33 && cCv <= 0.48, `daily solar cloudiness CV matches mid-latitude weather (got ${cCv.toFixed(3)})`);
   assert.ok(dailySolarCloud(172) > 1.0 && dailySolarCloud(355) < 0.8, "solstice weather factors match seasons");
   assert.ok(Math.abs(daySum(clear, 160) - daySum(clear, 162)) < 0.5, "solar_weather:false keeps smooth clear-sky curve");
 });

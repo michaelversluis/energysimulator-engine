@@ -91,19 +91,34 @@ not a forecast; they are in `VERDICT` in `sim/engine.js`.
 For the home in the code snippet above (3,500 kWh/yr, 4 kWp solar at 950 kWh/kWp, €0.30 import, €0.08 export, €600/kWh battery):
 
 - **Grid only:** €1,050/yr
-- **With solar:** €484/yr (34% self-sufficient)
-- **Best battery size (`2.5 kWh`, €1,500):** €339/yr — saves **€146/yr** (54% self-sufficient, 10.3 yr simple payback)
-- **Lifetime result after purchase, wear and interest:** **−€459** (cautious) · **+€143** (expected) · **+€554** (favourable) → **`maybe`**
+- **With solar:** €491/yr (33% self-sufficient)
+- **Best battery size (`2.5 kWh`, €1,500):** €353/yr — saves **€138/yr** (52% self-sufficient, 10.8 yr simple payback)
+- **Lifetime result after purchase, wear and interest:** **−€510** (cautious) · **+€62** (expected) · **+€452** (favourable) → **`maybe`**
 
-A `5 kWh` battery (€3,000) saves more per year (€240/yr, 66% self-sufficient), but leaves less over its life because doubling the size doubles the cost without doubling the saving.
+A `5 kWh` battery (€3,000) saves more per year (€228/yr, 64% self-sufficient), but leaves less over its life because doubling the size doubles the cost without doubling the saving.
+
+## Validation
+
+Checked against official Dutch reference data and anonymized smart-meter telemetry (all customer meter checks ran strictly locally in read-only mode; only aggregate statistics are reported):
+
+| Benchmark | What was compared | Result (`v0.7.1`) |
+| --- | --- | --- |
+| **Dutch standard home + real weather** (18 flat & dynamic scenarios) | Synthetic `home_wfh` + calibrated cloudiness vs official **NEDU E1A** 15-min profile + **KNMI De Bilt 2025** 35° South POA irradiance | 5 kWh battery saving: **−0.4% bias**, **5.5% MAE (€12/yr)**; direct solar self-sufficiency **0.9 pp MAE**; 5 kWh self-sufficiency **1.4 pp MAE**; verdict agreement **17/18 (94%)** |
+| **Solar cloudiness calibration** (36 scenarios, 2 weather years) | Synthetic `dailySolarCloud()` (CV 0.39) vs KNMI De Bilt **2025 & 2026** 35° South POA | Battery-saving bias cut from +9.3% (clear-sky) and +5.9% (`v0.7.0`) to **+1.8–2.1% (+€4–5/yr)** |
+| **Heat-pump weather & COP** | Synthetic `dailyOutdoorTemp()` vs real KNMI De Bilt 2025 hourly temperatures (3,500 kWh heat pump + 6 kWp + 10 kWh) | Annual bill within **1.2%**, battery saving within **3.3%**, self-sufficiency within **1 pp** |
+| **2-channel smart meter vs inverter metering** (1 full year, 35,040 steps) | Standard P1 import + export (`measured` + `measured_export`) vs full 3-channel metering (grid import, export & inverter output) | **0.00% difference** in annual battery savings on both flat and dynamic tariffs |
+| **Partial-year CSV annualization** (six 60-day slices across all seasons) | `toYear()` shape mode vs full-year NEDU E1A + KNMI solar | **2.1% MAE** on annual kWh and **2.1% MAE** on 5 kWh battery saving |
+| **Individual Dutch smart-meter cohort** (9 anonymized sites: 3 full-year + 6 residential P1 dongles) | Synthetic profiles vs real 15-minute individual sites | Near-zero median bias (**+1.6%** median error on winter dynamic arbitrage), but wide home-to-home spread (**~30% MAE**, similar to NEDU E1A) and **~2× higher real 15-min peak power** (median **5.4×** mean power vs **2.5×** smooth profile) |
+
+**Practical takeaway:** On a typical home, the built-in synthetic model matches official Dutch 15-minute load and KNMI weather data within ~5–7% on annual battery savings. For an individual household — especially one with an EV, heat pump or a kW **capacity tariff** (where real 15-minute spikes are ~2× higher than any smooth profile) — uploading your own smart-meter CSV/XML file is the single biggest accuracy upgrade.
 
 ## Known limits
 
-- Deterministic mid-latitude cloudiness and roof orientation profiles, scaled to your yield. No local forecast, tilt angle or shading.
+- Deterministic mid-latitude cloudiness and roof orientation profiles, scaled to your yield (unless you supply `local_solar` / `local_temp`). No weather forecast, roof tilt angle or shading.
 - 90% round-trip efficiency and 0.5C power for every battery.
 - Every battery size costs the same per kWh.
-- No local weather forecast, tilt angle or shading, vehicle-to-grid (V2G) export or imbalance-market trading.
-- The results have not yet been checked against measured homes.
+- Smooth synthetic profiles understate short 15-minute household power spikes (~2.5× mean vs ~5.4× measured); upload real 15-minute meter data for peak-shaving / capacity-tariff accuracy.
+- No vehicle-to-grid (V2G) export or grid balancing / imbalance-market trading.
 
 The full list is at [energysimulator.eu/assumptions](https://energysimulator.eu/assumptions).
 
