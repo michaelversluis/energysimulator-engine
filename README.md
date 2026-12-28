@@ -53,7 +53,7 @@ Hourly prices: pass `tariff: "dynamic"` and `spot_prices`, the `hourly` list fro
 For southern-hemisphere countries (Australia, New Zealand, South Africa), pass `hemisphere: "south"`.
 
 Solar, tariffs & trading options:
-- `pv_orientation`: `"south"` (default) | `"east_west"` | `"flat"` | `"east"` | `"west"` — plus optional second roof plane (`pv2_kwp`, `pv2_orientation`) for asymmetric or split roofs
+- `pv_orientation`: `"south"` (default) | `"east_west"` | `"flat"` | `"east"` | `"west"` — plus roof tilt angle (`pv_tilt`, default `35°`), optional second roof plane (`pv2_kwp`, `pv2_orientation`, `pv2_tilt`), and optional roof shading loss (`pv_shading_pct`, `0–60%`)
 - `local_solar`, `local_temp`: optional real local hourly solar irradiance (8,760 values, e.g. NASA POWER) and outdoor temperatures (365 daily or 8,760 hourly °C) for exact city-level sunshine, heat-pump COP and AC cooling
 - `solar_weather`: `true` (default, deterministic multi-day cloudiness) | `false` (smooth clear-sky)
 - `dst`: `true` (default, shifts summer solar noon +1 h for Daylight Saving Time) | `false`
@@ -114,7 +114,7 @@ Checked against official Dutch reference data and anonymized smart-meter telemet
 
 ## Known limits
 
-- Deterministic mid-latitude cloudiness and roof orientation profiles, scaled to your yield (unless you supply `local_solar` / `local_temp`). No weather forecast, roof tilt angle or shading.
+- Deterministic mid-latitude cloudiness and roof orientation/tilt profiles, scaled to your yield (unless you supply `local_solar` / `local_temp`). No live weather forecast.
 - 90% round-trip efficiency and 0.5C power for every battery.
 - Every battery size costs the same per kWh.
 - Smooth synthetic profiles understate short 15-minute household power spikes (~2.5× mean vs ~5.4× measured); upload real 15-minute meter data for peak-shaving / capacity-tariff accuracy.

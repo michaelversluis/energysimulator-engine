@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { simulate, buildYear, dispatch, sweepBattery, dayView, monthlyPeaks, isV2hPluggedIn, resolveLocalTemp, dailyOutdoorTemp, heatPumpCop, dailySolarCloud, isDstDay, solarShape, compareOptions, projectLifetime, CURRENCIES, DAYS, STEPS_PER_DAY } from "./engine.js";
+import { simulate, buildYear, dispatch, sweepBattery, dayView, monthlyPeaks, isV2hPluggedIn, resolveLocalTemp, dailyOutdoorTemp, heatPumpCop, dailySolarCloud, isDstDay, solarShape, tiltSeasonFactor, compareOptions, projectLifetime, CURRENCIES, DAYS, STEPS_PER_DAY } from "./engine.js";
 
 const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg}: ${a} vs ${b}`);
 
@@ -569,4 +569,24 @@ test("second roof plane (pv2_kwp) and local_solar / local_temp weather arrays wo
   const janLoad = rLoc.series.load.subarray(0, 31 * 96).reduce((a, b) => a + b, 0);
   const julLoad = rLoc.series.load.subarray(181 * 96, 212 * 96).reduce((a, b) => a + b, 0);
   assert.ok(janLoad > julLoad * 3, `local cold snap concentrates heat pump load in Jan (${janLoad.toFixed(0)} vs ${julLoad.toFixed(0)} kWh)`);
+});
+
+test("roof tilt angle shifts winter vs summer share and shading reduces annual output and low-angle sun", () => {
+  near(tiltSeasonFactor(172, 35), 1.0, 1e-9, "default 35° tilt is neutral");
+  assert.ok(tiltSeasonFactor(355, 55, "south") > 1.05, "steep 55° south roof boosts winter sun incidence");
+  assert.ok(tiltSeasonFactor(172, 55, "south") < 0.92, "steep 55° south roof lowers high summer noon incidence");
+  assert.ok(tiltSeasonFactor(355, 5, "south") < 0.85, "flat 5° roof reduces winter sun share");
+
+  const flatSun = buildYear({ consumption_kwh: 3500, pv_kwp: 4, yield_kwh_per_kwp: 1000, pv_tilt: 5 }).sun;
+  const steepSun = buildYear({ consumption_kwh: 3500, pv_kwp: 4, yield_kwh_per_kwp: 1000, pv_tilt: 60 }).sun;
+  near(flatSun.reduce((a, b) => a + b, 0), 4000, 0.1, "flat tilt conserves annual yield");
+  near(steepSun.reduce((a, b) => a + b, 0), 4000, 0.1, "steep tilt conserves annual yield");
+  const decFlat = flatSun.subarray(334 * 96, 365 * 96).reduce((a, b) => a + b, 0);
+  const decSteep = steepSun.subarray(334 * 96, 365 * 96).reduce((a, b) => a + b, 0);
+  assert.ok(decSteep > decFlat * 1.4, `steep roof yields much more in December (${decSteep.toFixed(0)} vs ${decFlat.toFixed(0)} kWh)`);
+
+  const unshaded = simulate({ consumption_kwh: 3500, pv_kwp: 4, yield_kwh_per_kwp: 1000, pv_shading_pct: 0, battery_kwh: 5 });
+  const shaded = simulate({ consumption_kwh: 3500, pv_kwp: 4, yield_kwh_per_kwp: 1000, pv_shading_pct: 20, battery_kwh: 5 });
+  near(shaded.pv.produced, 3200, 1, "20% shading cuts produced PV by 20%");
+  assert.ok(shaded.pv.saving < unshaded.pv.saving, "shading reduces solar savings");
 });

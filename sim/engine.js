@@ -23,8 +23,11 @@ export const DEFAULTS = {
   pv_kwp: 4,
   yield_kwh_per_kwp: 1000,
   pv_orientation: "south", // 'south' | 'east_west' | 'flat' | 'east' | 'west'
+  pv_tilt: 35, // roof tilt angle in degrees (0 = horizontal, 35 = typical pitched roof, 60+ = steep)
   pv2_kwp: 0, // optional second roof plane capacity in kWp (e.g. garage or west face)
   pv2_orientation: "west", // 'south' | 'east_west' | 'flat' | 'east' | 'west'
+  pv2_tilt: 35, // second roof plane tilt angle in degrees
+  pv_shading_pct: 0, // optional roof shading loss percentage (0..60, reduces annual yield and low-angle sun)
   local_solar: null, // optional 8760 hourly local solar irradiance array (e.g. NASA POWER ALLSKY_SFC_SW_DWN)
   local_temp: null, // optional 365 daily or 8760 hourly local outdoor temperature array (°C)
   solar_weather: true, // realistic deterministic cloudiness on solar (false = smooth clear-sky)
@@ -602,38 +605,68 @@ export function solarShape(day, hour, hemisphere = "north", orientation = "south
   return orientationFactor(x, orientation) * solarSeason(day, hemisphere);
 }
 
-function addRoofPlane(sun, kwp, yieldPerKwp, orientation, hemi, useWeather, useDst, localSolar) {
+/**
+ * Relative seasonal solar incidence factor for roof tilt `tiltDeg` (0..90°) vs the reference
+ * 35° mid-latitude roof. Steeper roofs catch relatively more low winter sun and less summer noon;
+ * flatter roofs catch relatively more high summer sun. Returns 1.0 at the default 35° tilt.
+ */
+export function tiltSeasonFactor(day, tiltDeg = 35, orientation = "south", hemisphere = "north") {
+  const beta = Number.isFinite(Number(tiltDeg)) ? Math.max(0, Math.min(90, Number(tiltDeg))) : 35;
+  if (Math.abs(beta - 35) < 0.1) return 1;
+  const DEG = Math.PI / 180;
+  const d = seasonDay(day, hemisphere);
+  const phi = 48 * DEG;
+  const decl = 23.45 * DEG * Math.sin((2 * Math.PI * (284 + d + 1)) / DAYS);
+  const zen = phi - decl; // noon zenith angle at mid-latitude
+  const poa = (bDeg) => {
+    const b = bDeg * DEG;
+    const beam = Math.max(0.06, Math.cos(zen - b));
+    const diff = (1 + Math.cos(b)) * 0.5;
+    return 0.65 * beam + 0.35 * diff;
+  };
+  const ratio = poa(beta) / Math.max(0.1, poa(35));
+  // Equator-facing planes get the full seasonal tilt shift; east/west/flat see ~40% of it.
+  const weight = orientation === "south" ? 1 : 0.4;
+  return 1 + (ratio - 1) * weight;
+}
+
+function addRoofPlane(sun, kwp, yieldPerKwp, orientation, hemi, useWeather, useDst, localSolar, tiltDeg = 35, shadingPct = 0) {
   if (!(kwp > 0)) return;
   const n = DAYS * STEPS_PER_DAY;
-  const annualPv = kwp * yieldPerKwp;
+  const shade = Math.max(0, Math.min(60, Number(shadingPct) || 0)) / 100;
+  const annualPv = kwp * yieldPerKwp * (1 - shade);
+  if (!(annualPv > 0)) return;
   const plane = new Float64Array(n);
   let sum = 0;
   const hasLocal = !!(localSolar && localSolar.length >= DAYS * 24);
   for (let d = 0; d < DAYS; d++) {
     const cloud = useWeather ? dailySolarCloud(d, hemi) : 1;
+    const tiltF = tiltSeasonFactor(d, tiltDeg, orientation, hemi);
     const len = dayLengthHours(d, hemi);
     const noon = useDst && isDstDay(d, hemi) ? 13 : 12;
     const rise = noon - len / 2, set = noon + len / 2;
     for (let s = 0; s < STEPS_PER_DAY; s++) {
       let w = 0;
+      const hour = s / 4 + 0.125;
+      const x = hour > rise && hour < set ? (hour - rise) / len : -1;
       if (hasLocal) {
         const hIdx = d * 24 + (s >> 2);
         const cur = Math.max(0, Number(localSolar[hIdx]) || 0);
         const nxt = Math.max(0, Number(localSolar[Math.min(DAYS * 24 - 1, hIdx + 1)]) || 0);
         const frac = (s & 3) * 0.25;
         w = cur + (nxt - cur) * frac;
-        if (w > 0 && orientation !== "flat") {
-          const hour = s / 4 + 0.125;
-          if (hour > rise && hour < set) {
-            const x = (hour - rise) / len;
-            const flatW = orientationFactor(x, "flat");
-            const oriRatio = flatW > 0.05 ? Math.max(0.35, Math.min(2.0, orientationFactor(x, orientation) / flatW)) : 1;
-            w *= oriRatio;
-          }
+        if (w > 0 && orientation !== "flat" && x >= 0) {
+          const flatW = orientationFactor(x, "flat");
+          const oriRatio = flatW > 0.05 ? Math.max(0.35, Math.min(2.0, orientationFactor(x, orientation) / flatW)) : 1;
+          w *= oriRatio;
         }
+        w *= tiltF;
       } else {
-        const hour = s / 4 + 0.125;
-        w = solarShape(d, hour, hemi, orientation, useDst) * cloud;
+        w = solarShape(d, hour, hemi, orientation, useDst) * cloud * tiltF;
+      }
+      if (w > 0 && shade > 0 && x >= 0) {
+        // Trees and nearby roofs block low-angle morning/evening sun more strongly than high midday sun.
+        w *= 1 - 0.35 * shade * (1 - Math.sin(Math.PI * x));
       }
       plane[d * STEPS_PER_DAY + s] = w;
       sum += w;
@@ -653,11 +686,14 @@ export function buildYear(input, prices = null) {
   const useWeather = input.solar_weather !== false;
   const useDst = input.dst !== false;
   const yieldKwh = input.yield_kwh_per_kwp ?? DEFAULTS.yield_kwh_per_kwp;
+  const tilt1 = input.pv_tilt ?? DEFAULTS.pv_tilt;
+  const tilt2 = input.pv2_tilt ?? DEFAULTS.pv2_tilt;
+  const shading = input.pv_shading_pct ?? DEFAULTS.pv_shading_pct;
 
   // Solar first so real-time PV-surplus appliances (solar boiler diverter, solar EV charger)
   // see genuine quarter-hour surplus rather than a fixed midday clock.
-  addRoofPlane(sun, input.pv_kwp || 0, yieldKwh, orientation, hemi, useWeather, useDst, input.local_solar);
-  addRoofPlane(sun, Math.max(0, Number(input.pv2_kwp) || 0), yieldKwh, input.pv2_orientation || "west", hemi, useWeather, useDst, input.local_solar);
+  addRoofPlane(sun, input.pv_kwp || 0, yieldKwh, orientation, hemi, useWeather, useDst, input.local_solar, tilt1, shading);
+  addRoofPlane(sun, Math.max(0, Number(input.pv2_kwp) || 0), yieldKwh, input.pv2_orientation || "west", hemi, useWeather, useDst, input.local_solar, tilt2, shading);
 
   // A home that already has solar and uploads both sides of its meter: the measured export is the
   // surplus that is really there (after its own use). It goes into "sun" as is; pv_kwp then means
