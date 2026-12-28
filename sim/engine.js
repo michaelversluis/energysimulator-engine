@@ -21,6 +21,7 @@ export const DEFAULTS = {
   consumption_kwh: 3500,
   profile: "home",
   pv_kwp: 4,
+  pv_existing: false, // true when solar panels are already owned (sunk cost: excludes solar purchase from capex, payback, lifetime & compareOptions)
   yield_kwh_per_kwp: 1000,
   pv_orientation: "south", // 'south' | 'east_west' | 'flat' | 'east' | 'west'
   pv_tilt: 35, // roof tilt angle in degrees (0 = horizontal, 35 = typical pitched roof, 60+ = steep)
@@ -1064,7 +1065,9 @@ function costOf(imported, exported, input) {
 function netCapex(input) {
   const subPct = Math.max(0, Math.min(100, Number(input.subsidy_pct) || 0)) / 100;
   const subAmt = Math.max(0, Number(input.subsidy_amount) || 0);
-  const rawPv = ((input.pv_kwp || 0) + Math.max(0, Number(input.pv2_kwp) || 0)) * (input.pv_cost_per_kwp || 0);
+  const rawPv = input.pv_existing
+    ? 0
+    : ((input.pv_kwp || 0) + Math.max(0, Number(input.pv2_kwp) || 0)) * (input.pv_cost_per_kwp || 0);
   const rawBat = (input.battery_kwh || 0) * (input.battery_cost_per_kwh || 0);
   let pvCapex = rawPv * (1 - subPct);
   let batCapex = rawBat * (1 - subPct);
@@ -1175,9 +1178,13 @@ export function simulate(raw) {
     Math.max(0, pvBat.v2hCharged - pvBat.v2hGridCharged);
   const totalSolarDischarged = pvBat.solarDischarged + pvBat.v2hSolarDischarged;
 
+  const newCapex = pvCapex + batCapex + v2hCapex;
+  const newSaving = input.pv_existing ? savingV2h + savingBat : savingTotal;
+
   return {
     input,
     measuredSolar: !!measuredSun,
+    pvExisting: !!input.pv_existing,
     base: {
       cost: costBase,
       imported: base.imported,
@@ -1199,7 +1206,7 @@ export function simulate(raw) {
       selfConsumptionPct: pct(pvOnly.direct, pvOnly.produced),
       selfSufficiencyPct: pct(pvOnly.direct, pvOnly.consumed),
       capex: pvCapex,
-      paybackYears: savingPv > 0 ? pvCapex / savingPv : null,
+      paybackYears: !input.pv_existing && savingPv > 0 ? pvCapex / savingPv : null,
     },
     v2h: {
       enabled: v2hEnabled,
@@ -1236,7 +1243,7 @@ export function simulate(raw) {
       selfSufficiencyPct: pct(pvBat.direct + totalSolarDischarged, pvBat.consumed),
       capex: batCapex,
       paybackYears: savingBat > 0 ? batCapex / savingBat : null,
-      paybackTotalYears: savingTotal > 0 ? (pvCapex + batCapex + v2hCapex) / savingTotal : null,
+      paybackTotalYears: newSaving > 0 ? newCapex / newSaving : null,
     },
     series: { load, sun, pvBat, prices },
   };
@@ -1354,7 +1361,7 @@ export function compareOptions(raw, { result = null, verdict = null } = {}) {
   const round10 = (v) => Math.max(10, Math.round(v / 10) * 10);
 
   const totalPvKwp = (input.pv_kwp || 0) + Math.max(0, Number(input.pv2_kwp) || 0);
-  if (totalPvKwp > 0 && !baseSim.measuredSolar) {
+  if (totalPvKwp > 0 && !baseSim.measuredSolar && !input.pv_existing) {
     options.push({
       id: "solar",
       saving: baseSim.pv.saving,
@@ -1443,19 +1450,22 @@ export function projectLifetime(raw, result = null) {
     return { capex, cumulative, netValue: cumulative[years], paybackYears };
   };
 
-  const pv = projectStream(r.pv.capex, r.pv.saving, pvDeg);
+  const pv = input.pv_existing
+    ? { capex: 0, cumulative: Array(years + 1).fill(0), netValue: 0, paybackYears: null }
+    : projectStream(r.pv.capex, r.pv.saving, pvDeg);
   const v2h = projectStream(r.v2h.capex, r.v2h.saving, batDeg);
   const battery = projectStream(r.battery.capex, r.battery.saving, batDeg);
 
-  // Combined solar + V2H + battery stream sums the separately degraded streams accurately
-  const totalCapex = r.pv.capex + r.v2h.capex + r.battery.capex;
+  // Combined new-investment stream sums separately degraded streams (excludes sunk solar when pv_existing is true)
+  const pvNewSaving = input.pv_existing ? 0 : r.pv.saving;
+  const totalCapex = (input.pv_existing ? 0 : r.pv.capex) + r.v2h.capex + r.battery.capex;
   const totalCum = [-totalCapex];
   let tCum = -totalCapex;
   const storSaving = r.v2h.saving + r.battery.saving;
-  let totalPb = totalCapex <= 0 && (r.pv.saving + storSaving) > 0 ? 0 : null;
+  let totalPb = totalCapex <= 0 && (pvNewSaving + storSaving) > 0 ? 0 : null;
   for (let y = 1; y <= 40; y++) {
     const prev = tCum;
-    const fPv = (r.pv.saving * Math.pow(1 - pvDeg, y - 1) * Math.pow(1 + infl, y - 1)) / Math.pow(1 + intr, y);
+    const fPv = pvNewSaving ? (pvNewSaving * Math.pow(1 - pvDeg, y - 1) * Math.pow(1 + infl, y - 1)) / Math.pow(1 + intr, y) : 0;
     const fBat = (storSaving * Math.pow(1 - batDeg, y - 1) * Math.pow(1 + infl, y - 1)) / Math.pow(1 + intr, y);
     const flow = fPv + fBat;
     tCum += flow;

@@ -590,3 +590,44 @@ test("roof tilt angle shifts winter vs summer share and shading reduces annual o
   near(shaded.pv.produced, 3200, 1, "20% shading cuts produced PV by 20%");
   assert.ok(shaded.pv.saving < unshaded.pv.saving, "shading reduces solar savings");
 });
+
+test("pv_existing excludes already-owned solar panels from capex, payback, lifetime cashflow and compareOptions", () => {
+  const baseCfg = {
+    consumption_kwh: 11800, profile: "home", pv_kwp: 7.2, yield_kwh_per_kwp: 950,
+    battery_kwh: 10, import_price: 0.30, export_price: 0.08,
+    pv_cost_per_kwp: 1100, battery_cost_per_kwh: 600,
+    heat_pump_kwh: 3500, heat_pump_type: "all_electric", ev_kwh: 2500, ev_charging: "evening",
+  };
+  const buyingNew = simulate(baseCfg);
+  const owned = simulate({ ...baseCfg, pv_existing: true });
+
+  assert.equal(buyingNew.pvExisting, false);
+  assert.equal(owned.pvExisting, true);
+  // Physics and bills stay identical
+  near(owned.pv.produced, buyingNew.pv.produced, 1e-9, "same solar production");
+  near(owned.pv.cost, buyingNew.pv.cost, 1e-9, "same bill with solar");
+  near(owned.battery.cost, buyingNew.battery.cost, 1e-9, "same bill with battery");
+  near(owned.battery.saving, buyingNew.battery.saving, 1e-9, "same battery saving");
+
+  // Solar purchase price is excluded when panels are already owned
+  assert.equal(owned.pv.capex, 0);
+  assert.equal(owned.pv.paybackYears, null);
+  near(owned.battery.capex, 6000, 1e-9, "battery capex unchanged");
+  near(owned.battery.paybackTotalYears, owned.battery.paybackYears, 1e-9, "total payback equals storage-only payback");
+  assert.ok(buyingNew.pv.capex > 7000, "default pv_existing=false still counts solar capex");
+
+  // compareOptions omits solar panels when already owned
+  const optsNew = compareOptions(baseCfg);
+  const optsOwned = compareOptions({ ...baseCfg, pv_existing: true });
+  assert.ok(optsNew.some((o) => o.id === "solar"), "buying-new includes solar upgrade");
+  assert.ok(!optsOwned.some((o) => o.id === "solar"), "pv_existing omits solar upgrade");
+  assert.ok(optsOwned.some((o) => o.id === "battery"), "pv_existing still includes battery");
+
+  // projectLifetime total stream starts at -batCapex and matches battery stream (no sunk solar capex or sunk solar return)
+  const lpOwned = projectLifetime({ ...baseCfg, pv_existing: true }, owned);
+  near(lpOwned.pv.capex, 0, 1e-9, "lifetime pv capex is 0");
+  near(lpOwned.pv.netValue, 0, 1e-9, "lifetime pv netValue is 0");
+  near(lpOwned.total.capex, owned.battery.capex, 1e-9, "lifetime total capex equals battery capex");
+  near(lpOwned.total.cumulative[0], -owned.battery.capex, 1e-9, "lifetime total starts at -batCapex");
+  near(lpOwned.total.netValue, lpOwned.battery.netValue, 1e-9, "lifetime total net matches battery-only net");
+});

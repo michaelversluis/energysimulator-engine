@@ -41,10 +41,14 @@ export interface SimulationInput {
   consumption_kwh?: number;
   profile?: ProfileName;
   pv_kwp?: number;
+  pv_existing?: boolean;
   yield_kwh_per_kwp?: number;
   pv_orientation?: PvOrientation;
+  pv_tilt?: number;
   pv2_kwp?: number;
   pv2_orientation?: PvOrientation;
+  pv2_tilt?: number;
+  pv_shading_pct?: number;
   local_solar?: ArrayLike<number> | null;
   local_temp?: ArrayLike<number> | null;
   solar_weather?: boolean;
@@ -100,10 +104,14 @@ export interface ResolvedSimulationInput {
   consumption_kwh: number;
   profile: ProfileName;
   pv_kwp: number;
+  pv_existing: boolean;
   yield_kwh_per_kwp: number;
   pv_orientation: PvOrientation;
+  pv_tilt: number;
   pv2_kwp: number;
   pv2_orientation: PvOrientation;
+  pv2_tilt: number;
+  pv_shading_pct: number;
   local_solar: ArrayLike<number> | null;
   local_temp: ArrayLike<number> | null;
   solar_weather: boolean;
@@ -217,6 +225,7 @@ export interface DispatchResult {
 export interface SimulationResult {
   input: ResolvedSimulationInput;
   measuredSolar: boolean;
+  pvExisting: boolean;
   base: {
     cost: number;
     imported: number;

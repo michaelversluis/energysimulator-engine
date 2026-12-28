@@ -53,6 +53,7 @@ Hourly prices: pass `tariff: "dynamic"` and `spot_prices`, the `hourly` list fro
 For southern-hemisphere countries (Australia, New Zealand, South Africa), pass `hemisphere: "south"`.
 
 Solar, tariffs & trading options:
+- `pv_existing`: `false` (default, counts panels as a new purchase) | `true` (panels are already on the roof — excludes solar purchase cost from capex, payback, `projectLifetime().total` and `compareOptions()`)
 - `pv_orientation`: `"south"` (default) | `"east_west"` | `"flat"` | `"east"` | `"west"` — plus roof tilt angle (`pv_tilt`, default `35°`), optional second roof plane (`pv2_kwp`, `pv2_orientation`, `pv2_tilt`), and optional roof shading loss (`pv_shading_pct`, `0–60%`)
 - `local_solar`, `local_temp`: optional real local hourly solar irradiance (8,760 values, e.g. NASA POWER) and outdoor temperatures (365 daily or 8,760 hourly °C) for exact city-level sunshine, heat-pump COP and AC cooling
 - `solar_weather`: `true` (default, deterministic multi-day cloudiness) | `false` (smooth clear-sky)
