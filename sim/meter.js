@@ -527,10 +527,14 @@ export function toYear(readings, { key = "kwh", fillFrom = null } = {}) {
 }
 
 /** One call: CSV text → engine input pieces + a human summary. */
-export function importMeterCsv(text) {
+export function importMeterCsv(text, options = {}) {
   const parsed = parseCsv(text);
   const year = toYear(parsed.readings);
   const warnings = parsed.warnings.slice();
+  const peaksFlattened = parsed.interval > 15;
+  if (peaksFlattened && Number(options && options.capacityTariff) > 0) {
+    warnings.push(`Data is at ${parsed.interval}-minute intervals (split evenly into 15-minute steps). True 15-minute kW peaks and your capacity tariff will be underestimated; export 15-minute readings for an accurate peak calculation.`);
+  }
   let exportYear = null;
   if (parsed.hasExport) {
     // A home with solar: the export side is kept as measured. It needs a full year, because solar
@@ -539,7 +543,7 @@ export function importMeterCsv(text) {
     else warnings.push("Export to the grid needs a full year of data; with a shorter file only your consumption from the grid is used.");
   }
   return {
-    ...year, interval: parsed.interval, columns: parsed.columns, warnings, readings: parsed.readings.length,
+    ...year, interval: parsed.interval, peaksFlattened, columns: parsed.columns, warnings, readings: parsed.readings.length,
     ...(parsed.format ? { format: parsed.format } : {}),
     ...(exportYear ? { export: exportYear.load, exportKwhYear: exportYear.kwhYear } : {}),
   };

@@ -47,8 +47,15 @@ export interface YearLoadShape {
 
 export type YearLoad = YearLoadFull | YearLoadShape;
 
+export interface ImportMeterOptions {
+  /** Set true (or > 0) when a 15-minute kW capacity tariff is enabled so >15-min files emit a peak-flattening warning. */
+  capacityTariff?: boolean | number;
+}
+
 export type ImportedMeter = YearLoad & {
   interval: number;
+  /** True when source intervals exceed 15 minutes and were split evenly across 15-minute steps, flattening short kW peaks. */
+  peaksFlattened: boolean;
   columns: ParsedCsv["columns"];
   warnings: string[];
   readings: number;
@@ -60,4 +67,4 @@ export type ImportedMeter = YearLoad & {
 export function parseStamp(s: string, options?: ParseStampOptions): number;
 export function parseCsv(text: string): ParsedCsv;
 export function toYear(readings: MeterReading[], options?: ToYearOptions): YearLoad;
-export function importMeterCsv(text: string): ImportedMeter;
+export function importMeterCsv(text: string, options?: ImportMeterOptions): ImportedMeter;

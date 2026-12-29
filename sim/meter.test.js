@@ -304,6 +304,33 @@ test("Octopus Energy CSV with Consumption first, Estimated flag and ISO timezone
   }).join("\n");
   const m = importMeterCsv(csv);
   assert.equal(m.interval, 30);
+  assert.equal(m.peaksFlattened, true);
   assert.equal(m.mode, "full");
   near(m.kwhYear, 3500, 5, "Octopus full-year kWh");
+});
+
+test("flags >15-min intervals when capacity tariff is active (peak flattening)", () => {
+  // Flanders example: four 15-min readings of 1.5, 0.5, 0.5, 0.5 kWh = 6 kW peak,
+  // whereas importing the same hour as 3.0 kWh splits evenly to 0.75 kWh = 3 kW.
+  const q15Rows = synthYear(15, Date.UTC(2025, 0, 1), 365);
+  q15Rows[40].kwh = 1.5; q15Rows[41].kwh = 0.5; q15Rows[42].kwh = 0.5; q15Rows[43].kwh = 0.5;
+  const csv15 = "timestamp,consumption_kwh\n" + q15Rows.map((r) => `${iso(r.t)},${r.kwh.toFixed(4)}`).join("\n");
+  const m15 = importMeterCsv(csv15, { capacityTariff: 50 });
+  assert.equal(m15.interval, 15);
+  assert.equal(m15.peaksFlattened, false);
+  assert.ok(!m15.warnings.some((w) => /capacity tariff/i.test(w)), "no peak warning on 15-min data");
+  near(m15.load[40] * 4, 6.0, 0.01, "15-min file preserves 6 kW peak");
+
+  const h60Rows = synthYear(60, Date.UTC(2025, 0, 1), 365);
+  h60Rows[10].kwh = 3.0;
+  const csv60 = "timestamp,consumption_kwh\n" + h60Rows.map((r) => `${iso(r.t)},${r.kwh.toFixed(4)}`).join("\n");
+  const m60Off = importMeterCsv(csv60);
+  assert.equal(m60Off.interval, 60);
+  assert.equal(m60Off.peaksFlattened, true);
+  assert.ok(!m60Off.warnings.some((w) => /capacity tariff/i.test(w)), "silent when capacity tariff is off");
+
+  const m60On = importMeterCsv(csv60, { capacityTariff: true });
+  assert.equal(m60On.peaksFlattened, true);
+  assert.ok(m60On.warnings.some((w) => /60-minute/i.test(w) && /capacity tariff/i.test(w)), "warns on hourly data with capacity tariff");
+  near(m60On.load[40] * 4, 3.0, 0.01, "hourly equal split gives 3 kW");
 });
