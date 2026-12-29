@@ -12,3 +12,8 @@ source and licence, and keeps that credit when you reuse it:
 - DK, NO, SE: Energinet Energi Data Service (energidataservice.dk), CC BY 4.0
 - AU: Australian Energy Market Operator (AEMO), AEMO copyright permissions
 - US: California ISO (OASIS), California ISO terms of use
+
+Public reference datasets in data/validation/ keep the licence and credit of their sources:
+
+- data/validation/knmi-debilt-2025.json: Royal Netherlands Meteorological Institute (KNMI) Open Data (station 260 De Bilt), CC BY 4.0
+- data/validation/nedu-e1a-2025.json: MFFBAS / NEDU public Dutch standard residential profile E1A (2025), public sector market reference fractions (contains zero personal or household data)

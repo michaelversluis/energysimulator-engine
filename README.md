@@ -63,7 +63,7 @@ Solar, tariffs & trading options:
 - `capacity_tariff_per_kw_year`, `capacity_min_kw`, `peak_shaving_kw` + `monthlyPeaks()`: monthly 15-minute peak-demand billing (e.g. Belgian Flanders Fluvius *capaciteitstarief*, Sweden, Norway) with battery/V2H peak shaving and peak-safe dynamic grid charging
 - `v2h_enabled`, `v2h_kwh`, `v2h_power_kw`, `v2h_schedule` (`"workdays"` | `"parttime"` | `"home"`), `v2h_cost`: bidirectional Vehicle-to-Home EV storage modelled alongside or instead of a stationary home battery
 - `battery_grid_export`, `energy_tax`, `tax_refund_on_export`: opt-in dynamic peak export from the battery, modelling double energy tax on grid-to-grid cycles (`tax_refund_on_export: false`) vs certified tax refund (`tax_refund_on_export: true`)
-- `subsidy_pct`, `subsidy_amount`, `price_inflation_pct`, `interest_pct`, `pv_degradation_pct`, `battery_degradation_pct` + `projectLifetime(input)`: multi-year cumulative cashflow projection and real discounted payback
+- `subsidy_pct`, `subsidy_amount`, `price_inflation_pct`, `interest_pct`, `pv_degradation_pct`, `battery_degradation_pct`, `annual_maintenance`, `inverter_replacement_cost`, `inverter_replacement_year` + `projectLifetime(input)`: multi-year cumulative cashflow projection and real discounted payback
 - `compareOptions(input)`: compares concrete home upgrades (smart EV charging, solar boiler diverter, smart heat-pump schedule, V2H bidirectional charger, solar panels, best battery) ranked by payback on your own inputs
 
 Extra appliances (each defaults to `0` and is added on top of `consumption_kwh` or `measured` with realistic weather, power and surplus physics):
@@ -100,16 +100,16 @@ A `5 kWh` battery (€3,000) saves more per year (€228/yr, 64% self-sufficient
 
 ## Validation
 
-Checked against official Dutch reference data and anonymized smart-meter telemetry (all customer meter checks ran strictly locally in read-only mode; only aggregate statistics are reported):
+Run **`npm run validate`** (also enforced in GitHub Actions CI) to reproduce the first four benchmarks locally against the committed public, zero-PII reference datasets in `data/validation/` (`knmi-debilt-2025.json` and `nedu-e1a-2025.json`) plus `data/prices/NL.json`:
 
-| Benchmark | What was compared | Result (`v0.7.1`) |
-| --- | --- | --- |
-| **Dutch standard home + real weather** (18 flat & dynamic scenarios) | Synthetic `home_wfh` + calibrated cloudiness vs official **NEDU E1A** 15-min profile + **KNMI De Bilt 2025** 35° South POA irradiance | 5 kWh battery saving: **−0.4% bias**, **5.5% MAE (€12/yr)**; direct solar self-sufficiency **0.9 pp MAE**; 5 kWh self-sufficiency **1.4 pp MAE**; verdict agreement **17/18 (94%)** |
-| **Solar cloudiness calibration** (36 scenarios, 2 weather years) | Synthetic `dailySolarCloud()` (CV 0.39) vs KNMI De Bilt **2025 & 2026** 35° South POA | Battery-saving bias cut from +9.3% (clear-sky) and +5.9% (`v0.7.0`) to **+1.8–2.1% (+€4–5/yr)** |
-| **Heat-pump weather & COP** | Synthetic `dailyOutdoorTemp()` vs real KNMI De Bilt 2025 hourly temperatures (3,500 kWh heat pump + 6 kWp + 10 kWh) | Annual bill within **1.2%**, battery saving within **3.3%**, self-sufficiency within **1 pp** |
-| **2-channel smart meter vs inverter metering** (1 full year, 35,040 steps) | Standard P1 import + export (`measured` + `measured_export`) vs full 3-channel metering (grid import, export & inverter output) | **0.00% difference** in annual battery savings on both flat and dynamic tariffs |
-| **Partial-year CSV annualization** (six 60-day slices across all seasons) | `toYear()` shape mode vs full-year NEDU E1A + KNMI solar | **2.1% MAE** on annual kWh and **2.1% MAE** on 5 kWh battery saving |
-| **Individual Dutch smart-meter cohort** (9 anonymized sites: 3 full-year + 6 residential P1 dongles) | Synthetic profiles vs real 15-minute individual sites | Near-zero median bias (**+1.6%** median error on winter dynamic arbitrage), but wide home-to-home spread (**~30% MAE**, similar to NEDU E1A) and **~2× higher real 15-min peak power** (median **5.4×** mean power vs **2.5×** smooth profile) |
+| Benchmark | Reproducibility | What was compared | Result |
+| --- | --- | --- | --- |
+| **Dutch standard home + real weather** (18 flat & dynamic scenarios) | **Reproducible (`npm run validate`, CI)** | Synthetic `home_wfh` + calibrated cloudiness vs **MFFBAS/NEDU E1A 2025** 15-min profile + **KNMI De Bilt 2025** 35° South POA irradiance | 5 kWh battery saving: **−0.4% bias**, **5.5% MAE (€11.6/yr)**; direct solar self-sufficiency **0.9 pp MAE**; 5 kWh self-sufficiency **1.4 pp MAE**; verdict agreement **17/18 (94%)** |
+| **Solar cloudiness calibration** (18 scenarios, clear-sky vs weather) | **Reproducible (`npm run validate`, CI)** | Synthetic `dailySolarCloud()` (CV 0.39) vs clear-sky against **KNMI De Bilt 2025** 35° South POA | Battery-saving bias cut from **+9.3%** (clear-sky) to **+2.1% (+€4.7/yr)** |
+| **Heat-pump weather & COP** | **Reproducible (`npm run validate`, CI)** | Synthetic `dailyOutdoorTemp()` vs real **KNMI De Bilt 2025** hourly temperatures (3,500 kWh base + 3,500 kWh heat pump + 6 kWp + 10 kWh) | Annual bill within **0.75%**, battery saving within **3.1%**, self-sufficiency **0.0 pp** |
+| **2-channel smart meter vs inverter metering** (35,040 steps) | **Reproducible (`npm run validate`, CI)** | Standard P1 net import + export (`measured` + `measured_export`) vs gross 3-channel metering on flat & dynamic NL tariffs | **0.0000% difference** in annual battery savings on both flat and dynamic tariffs |
+| **Partial-year CSV annualization** (six 60-day slices across all seasons) | **Reproducible (`npm run validate`, CI)** | `importMeterCsv()` shape mode vs full-year NEDU E1A 2025 + KNMI POA 35° | **2.1% MAE** on annual kWh and **1.8% MAE** on 5 kWh battery saving |
+| **Individual Dutch smart-meter cohort** (9 anonymized residential P1 sites) | *Author-reported (private telemetry not committed for privacy)* | Synthetic profiles vs real 15-minute individual homes | Near-zero median bias (**+1.6%** median error on winter dynamic arbitrage), wide home-to-home spread (**~30% MAE**, similar to NEDU E1A) and **~2× higher real 15-min peak power** (median **5.4×** mean power vs **2.5×** smooth profile) |
 
 **Practical takeaway:** On a typical home, the built-in synthetic model matches official Dutch 15-minute load and KNMI weather data within ~5–7% on annual battery savings. For an individual household — especially one with an EV, heat pump or a kW **capacity tariff** (where real 15-minute spikes are ~2× higher than any smooth profile) — uploading your own smart-meter CSV/XML file is the single biggest accuracy upgrade.
 
@@ -125,7 +125,7 @@ The full list is at [energysimulator.eu/assumptions](https://energysimulator.eu/
 
 ## Develop
 
-`npm test` runs all tests (Node 20 or newer). `npm run benchmark -- path/to/meter.csv` runs an anonymized smart-meter file through the engine and prints validation metrics. See [CONTRIBUTING.md](CONTRIBUTING.md).
+`npm test` runs all unit tests (Node 20 or newer). `npm run validate` runs the public KNMI De Bilt 2025 + MFFBAS/NEDU E1A 2025 validation suite (also checked in CI). `npm run benchmark -- path/to/meter.csv` runs an anonymized smart-meter file through the engine and prints metrics. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Licence
 
