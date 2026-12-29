@@ -58,6 +58,9 @@ export const DEFAULTS = {
   interest_pct: 0, // annual interest / financing discount rate (%) for multi-year cashflow projection
   pv_degradation_pct: 0.5, // annual solar panel yield degradation (%)
   battery_degradation_pct: 2.0, // annual battery capacity/saving degradation (%)
+  annual_maintenance: 0, // optional annual maintenance / insurance cost in local currency
+  inverter_replacement_cost: 0, // optional one-time inverter replacement cost in local currency
+  inverter_replacement_year: 12, // year in which inverter_replacement_cost is incurred (1..30)
   projection_years: 15, // horizon for projectLifetime()
   currency: "€",
   hemisphere: "north", // 'north' | 'south' (shifts seasons by half a year for AU/NZ/ZA)
@@ -1423,7 +1426,8 @@ export function compareOptions(raw, { result = null, verdict = null } = {}) {
 
 /**
  * Multi-year cumulative cashflow projection including electricity price inflation,
- * financing/discount interest rate, panel degradation, battery degradation, and subsidies.
+ * financing/discount interest rate, panel degradation, battery degradation, subsidies,
+ * optional annual maintenance and optional one-time inverter replacement.
  */
 export function projectLifetime(raw, result = null) {
   const input = { ...DEFAULTS, ...raw };
@@ -1433,28 +1437,36 @@ export function projectLifetime(raw, result = null) {
   const intr = Math.max(0, Number(input.interest_pct) || 0) / 100;
   const pvDeg = Math.max(0, Math.min(20, Number(input.pv_degradation_pct) || 0)) / 100;
   const batDeg = Math.max(0, Math.min(20, Number(input.battery_degradation_pct) || 0)) / 100;
+  const maint = Math.max(0, Number(input.annual_maintenance) || 0);
+  const invCost = Math.max(0, Number(input.inverter_replacement_cost) || 0);
+  const invYear = Math.max(1, Math.min(30, Math.round(Number(input.inverter_replacement_year) || 12)));
+  const opsInYear = (y) => (maint + (y === invYear ? invCost : 0)) / Math.pow(1 + intr, y);
 
-  const projectStream = (capex, savingY1, deg) => {
+  const projectStream = (capex, savingY1, deg, applyOps = false) => {
     const cumulative = [-capex];
     let cum = -capex;
-    let paybackYears = capex <= 0 && savingY1 > 0 ? 0 : null;
+    const active = capex > 0 || savingY1 > 0;
+    let paybackYears = capex <= 0 && savingY1 > 0 && !(applyOps && (maint > 0 || invCost > 0)) ? 0 : null;
     for (let y = 1; y <= 40; y++) {
       const prev = cum;
-      const flow = (savingY1 * Math.pow(1 - deg, y - 1) * Math.pow(1 + infl, y - 1)) / Math.pow(1 + intr, y);
+      const gross = (savingY1 * Math.pow(1 - deg, y - 1) * Math.pow(1 + infl, y - 1)) / Math.pow(1 + intr, y);
+      const flow = gross - (applyOps && active ? opsInYear(y) : 0);
       cum += flow;
       if (y <= years) cumulative.push(cum);
-      if (paybackYears === null && prev < 0 && cum >= 0 && flow > 0) {
+      if (cum < 0) paybackYears = null;
+      else if (paybackYears === null && prev < 0 && cum >= 0 && flow > 0) {
         paybackYears = (y - 1) + (-prev) / flow;
       }
     }
     return { capex, cumulative, netValue: cumulative[years], paybackYears };
   };
 
+  const hasStorage = input.battery_kwh > 0 || input.v2h_enabled;
   const pv = input.pv_existing
     ? { capex: 0, cumulative: Array(years + 1).fill(0), netValue: 0, paybackYears: null }
-    : projectStream(r.pv.capex, r.pv.saving, pvDeg);
-  const v2h = projectStream(r.v2h.capex, r.v2h.saving, batDeg);
-  const battery = projectStream(r.battery.capex, r.battery.saving, batDeg);
+    : projectStream(r.pv.capex, r.pv.saving, pvDeg, !hasStorage);
+  const v2h = projectStream(r.v2h.capex, r.v2h.saving, batDeg, false);
+  const battery = projectStream(r.battery.capex, r.battery.saving, batDeg, Boolean(input.pv_existing));
 
   // Combined new-investment stream sums separately degraded streams (excludes sunk solar when pv_existing is true)
   const pvNewSaving = input.pv_existing ? 0 : r.pv.saving;
@@ -1462,20 +1474,25 @@ export function projectLifetime(raw, result = null) {
   const totalCum = [-totalCapex];
   let tCum = -totalCapex;
   const storSaving = r.v2h.saving + r.battery.saving;
-  let totalPb = totalCapex <= 0 && (pvNewSaving + storSaving) > 0 ? 0 : null;
+  const totalActive = totalCapex > 0 || pvNewSaving + storSaving > 0;
+  let totalPb = totalCapex <= 0 && (pvNewSaving + storSaving) > 0 && !(maint > 0 || invCost > 0) ? 0 : null;
   for (let y = 1; y <= 40; y++) {
     const prev = tCum;
     const fPv = pvNewSaving ? (pvNewSaving * Math.pow(1 - pvDeg, y - 1) * Math.pow(1 + infl, y - 1)) / Math.pow(1 + intr, y) : 0;
     const fBat = (storSaving * Math.pow(1 - batDeg, y - 1) * Math.pow(1 + infl, y - 1)) / Math.pow(1 + intr, y);
-    const flow = fPv + fBat;
+    const flow = fPv + fBat - (totalActive ? opsInYear(y) : 0);
     tCum += flow;
     if (y <= years) totalCum.push(tCum);
-    if (totalPb === null && prev < 0 && tCum >= 0 && flow > 0) {
+    if (tCum < 0) totalPb = null;
+    else if (totalPb === null && prev < 0 && tCum >= 0 && flow > 0) {
       totalPb = (y - 1) + (-prev) / flow;
     }
   }
   return {
     years,
+    annualMaintenance: maint,
+    inverterReplacementCost: invCost,
+    inverterReplacementYear: invYear,
     pv,
     v2h,
     battery,

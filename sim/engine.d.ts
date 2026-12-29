@@ -78,6 +78,9 @@ export interface SimulationInput {
   interest_pct?: number;
   pv_degradation_pct?: number;
   battery_degradation_pct?: number;
+  annual_maintenance?: number;
+  inverter_replacement_cost?: number;
+  inverter_replacement_year?: number;
   projection_years?: number;
   currency?: string;
   hemisphere?: Hemisphere;
@@ -141,6 +144,9 @@ export interface ResolvedSimulationInput {
   interest_pct: number;
   pv_degradation_pct: number;
   battery_degradation_pct: number;
+  annual_maintenance: number;
+  inverter_replacement_cost: number;
+  inverter_replacement_year: number;
   projection_years: number;
   currency: string;
   hemisphere: Hemisphere;
@@ -352,6 +358,9 @@ export interface LifetimeStream {
 
 export interface LifetimeProjection {
   years: number;
+  annualMaintenance: number;
+  inverterReplacementCost: number;
+  inverterReplacementYear: number;
   pv: LifetimeStream;
   v2h: LifetimeStream;
   battery: LifetimeStream;

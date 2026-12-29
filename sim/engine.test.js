@@ -631,3 +631,28 @@ test("pv_existing excludes already-owned solar panels from capex, payback, lifet
   near(lpOwned.total.cumulative[0], -owned.battery.capex, 1e-9, "lifetime total starts at -batCapex");
   near(lpOwned.total.netValue, lpOwned.battery.netValue, 1e-9, "lifetime total net matches battery-only net");
 });
+
+test("projectLifetime subtracts annual maintenance and discounted inverter replacement at target year", () => {
+  const cfg = {
+    consumption_kwh: 4500, pv_kwp: 5, battery_kwh: 5, yield_kwh_per_kwp: 1000,
+    import_price: 0.35, export_price: 0.08, pv_cost_per_kwp: 1100, battery_cost_per_kwh: 600,
+    projection_years: 15, interest_pct: 0,
+  };
+  const base = projectLifetime(cfg);
+  const withOps = projectLifetime({
+    ...cfg,
+    annual_maintenance: 60,
+    inverter_replacement_cost: 1200,
+    inverter_replacement_year: 12,
+  });
+  // Exact 15-year difference at 0% discount: 15 * 60 + 1200 = 2100
+  near(base.total.netValue - withOps.total.netValue, 2100, 1e-6, "exact maintenance + year-12 replacement deduction");
+  // Year 11 has only 11 * 60 = 660 deducted; year 12 jumps by an extra 1200
+  near(base.total.cumulative[11] - withOps.total.cumulative[11], 660, 1e-6, "no replacement before year 12");
+  near(base.total.cumulative[12] - withOps.total.cumulative[12], 720 + 1200, 1e-6, "replacement incurred in year 12");
+  assert.ok(withOps.total.paybackYears > base.total.paybackYears, "lifecycle costs lengthen payback");
+  // Discounting applies to replacement cost when interest_pct > 0
+  const disc = projectLifetime({ ...cfg, interest_pct: 4, inverter_replacement_cost: 1200, inverter_replacement_year: 12 });
+  const discBase = projectLifetime({ ...cfg, interest_pct: 4 });
+  near(discBase.total.netValue - disc.total.netValue, 1200 / Math.pow(1.04, 12), 1e-6, "discounted inverter replacement");
+});
