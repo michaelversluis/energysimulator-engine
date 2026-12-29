@@ -108,6 +108,15 @@ function medianInterval(readings, fallback = 15) {
   return Math.round(gaps[Math.floor(gaps.length / 2)]);
 }
 
+// Local wall-clock DST spring-forward jumps 60 min (e.g. 01:45 -> 03:00 on a Sunday in Mar/Apr/Sep/Oct)
+// while only one real interval elapsed; do not treat it as a missing-data gap.
+function isDstSpringForward(tPrev, tNext, iv) {
+  if (Math.round((tNext - tPrev) / 60000) !== iv + 60) return false;
+  const d = new Date(tPrev);
+  const mo = d.getUTCMonth();
+  return d.getUTCDay() === 0 && (mo === 2 || mo === 3 || mo === 8 || mo === 9) && d.getUTCHours() <= 3;
+}
+
 /** Parse Australian AEMO NEM12 CSV (100/200/300 records, E* import & B* export registers). */
 function parseNem12(lines) {
   const warnings = [];
@@ -414,7 +423,11 @@ export function parseCsv(text) {
     let out = [];
     if (cumulative) {
       const k = unit ? unit.k : pts[pts.length - 1].v - pts[0].v > 200000 ? 0.001 : 1; // Wh vs kWh counters
-      for (let i = 1; i < pts.length; i++) out.push({ t: pts[i - 1].t, kwh: (pts[i].v - pts[i - 1].v) * k, dt: (pts[i].t - pts[i - 1].t) / 60000 });
+      for (let i = 1; i < pts.length; i++) {
+        const rawDt = (pts[i].t - pts[i - 1].t) / 60000;
+        const dt = isDstSpringForward(pts[i - 1].t, pts[i].t, iv) ? iv : rawDt;
+        out.push({ t: pts[i - 1].t, kwh: (pts[i].v - pts[i - 1].v) * k, dt });
+      }
       warnings.push("Cumulative meter readings detected; differences between readings were used.");
     } else {
       // energy per interval, or average power

@@ -354,3 +354,23 @@ test("flags per-reading dt > 15 min when a 15-min cumulative meter skips timesta
   assert.equal(m.peaksFlattened, true, "peaksFlattened catches per-reading dt > 15");
   assert.ok(m.warnings.some((w) => /1 reading\(s\)/i.test(w) && /capacity tariff/i.test(w)), "emits gap warning");
 });
+
+test("does not false-flag EU/US DST spring-forward jump (01:45 -> 03:00) on 15-min cumulative meters", () => {
+  // Sunday 30 March 2025 (EU DST spring-forward): local wall clock skips 02:00..02:45
+  const start = Date.UTC(2025, 2, 20); // 20 Mar 2025
+  const rows = ["timestamp,meter_reading_kwh"];
+  let cum = 12000;
+  for (let i = 0; i < 96 * 20; i++) {
+    const t = start + i * 15 * 60000;
+    const d = new Date(t);
+    const isDstSkip = d.getUTCMonth() === 2 && d.getUTCDate() === 30 && d.getUTCHours() === 2;
+    if (isDstSkip) continue; // non-existent local wall-clock hour
+    rows.push(`${iso(t)},${cum.toFixed(3)}`);
+    cum += 0.15;
+  }
+  const m = importMeterCsv(rows.join("\n"), { capacityTariff: 50 });
+  assert.equal(m.interval, 15);
+  assert.equal(m.flattenedReadings, 0, "DST spring-forward is not a missing-data gap");
+  assert.equal(m.peaksFlattened, false, "peaksFlattened stays false across clean DST jump");
+  assert.ok(!m.warnings.some((w) => /capacity tariff/i.test(w)), "no false capacity-tariff gap warning");
+});
