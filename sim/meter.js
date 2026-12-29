@@ -434,7 +434,8 @@ export function parseCsv(text) {
     const by = new Map();
     for (const ci of cols) for (const r of series(ci)) {
       const o = by.get(r.t);
-      if (o) o.kwh += r.kwh; else by.set(r.t, { ...r });
+      if (o) { o.kwh += r.kwh; if (r.dt > o.dt) o.dt = r.dt; }
+      else by.set(r.t, { ...r });
     }
     return [...by.values()].sort((a, b) => a.t - b.t);
   }
@@ -531,9 +532,14 @@ export function importMeterCsv(text, options = {}) {
   const parsed = parseCsv(text);
   const year = toYear(parsed.readings);
   const warnings = parsed.warnings.slice();
-  const peaksFlattened = parsed.interval > 15;
+  const flattenedReadings = parsed.readings.reduce((n, r) => n + (Math.round(r.dt / 15) > 1 ? 1 : 0), 0);
+  const peaksFlattened = parsed.interval > 15 || flattenedReadings > 0;
   if (peaksFlattened && Number(options && options.capacityTariff) > 0) {
-    warnings.push(`Data is at ${parsed.interval}-minute intervals (split evenly into 15-minute steps). True 15-minute kW peaks and your capacity tariff will be underestimated; export 15-minute readings for an accurate peak calculation.`);
+    if (parsed.interval > 15) {
+      warnings.push(`Data is at ${parsed.interval}-minute intervals (split evenly into 15-minute steps). True 15-minute kW peaks and your capacity tariff will be underestimated; export 15-minute readings for an accurate peak calculation.`);
+    } else {
+      warnings.push(`Found ${flattenedReadings} reading(s) spanning more than 15 minutes (split evenly across 15-minute steps). Any kW peak inside those gaps may be underestimated for the capacity tariff.`);
+    }
   }
   let exportYear = null;
   if (parsed.hasExport) {
@@ -543,7 +549,7 @@ export function importMeterCsv(text, options = {}) {
     else warnings.push("Export to the grid needs a full year of data; with a shorter file only your consumption from the grid is used.");
   }
   return {
-    ...year, interval: parsed.interval, peaksFlattened, columns: parsed.columns, warnings, readings: parsed.readings.length,
+    ...year, interval: parsed.interval, peaksFlattened, flattenedReadings, columns: parsed.columns, warnings, readings: parsed.readings.length,
     ...(parsed.format ? { format: parsed.format } : {}),
     ...(exportYear ? { export: exportYear.load, exportKwhYear: exportYear.kwhYear } : {}),
   };

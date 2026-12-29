@@ -331,6 +331,26 @@ test("flags >15-min intervals when capacity tariff is active (peak flattening)",
 
   const m60On = importMeterCsv(csv60, { capacityTariff: true });
   assert.equal(m60On.peaksFlattened, true);
+  assert.ok(m60On.flattenedReadings > 0);
   assert.ok(m60On.warnings.some((w) => /60-minute/i.test(w) && /capacity tariff/i.test(w)), "warns on hourly data with capacity tariff");
   near(m60On.load[40] * 4, 3.0, 0.01, "hourly equal split gives 3 kW");
+});
+
+test("flags per-reading dt > 15 min when a 15-min cumulative meter skips timestamps", () => {
+  // 15-min cumulative meter skips 10:15, 10:30, 10:45 on day 1; median interval stays 15,
+  // but the 10:00 -> 11:00 reading has dt=60 and splits its 3 kWh delta 4 ways (3 kW instead of up to 12 kW).
+  const start = Date.UTC(2025, 0, 1);
+  const rows = ["timestamp,meter_reading_kwh"];
+  let cum = 10000;
+  for (let i = 0; i < 96 * 30; i++) {
+    const t = start + i * 15 * 60000;
+    const isGap = i === 41 || i === 42 || i === 43; // skip 10:15, 10:30, 10:45 on day 1
+    if (!isGap) rows.push(`${iso(t)},${cum.toFixed(3)}`);
+    cum += (i === 40 ? 1.5 : i === 41 || i === 42 || i === 43 ? 0.5 : 0.1);
+  }
+  const m = importMeterCsv(rows.join("\n"), { capacityTariff: 50 });
+  assert.equal(m.interval, 15, "median interval stays 15 min");
+  assert.equal(m.flattenedReadings, 1, "single 60-min cumulative gap detected");
+  assert.equal(m.peaksFlattened, true, "peaksFlattened catches per-reading dt > 15");
+  assert.ok(m.warnings.some((w) => /1 reading\(s\)/i.test(w) && /capacity tariff/i.test(w)), "emits gap warning");
 });

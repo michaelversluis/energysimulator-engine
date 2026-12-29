@@ -54,8 +54,10 @@ export interface ImportMeterOptions {
 
 export type ImportedMeter = YearLoad & {
   interval: number;
-  /** True when source intervals exceed 15 minutes and were split evenly across 15-minute steps, flattening short kW peaks. */
+  /** True when the file interval exceeds 15 min or any reading spans multiple 15-min steps (flattening short kW peaks). */
   peaksFlattened: boolean;
+  /** Number of readings whose duration spans more than one 15-minute step (Math.round(dt / 15) > 1). */
+  flattenedReadings: number;
   columns: ParsedCsv["columns"];
   warnings: string[];
   readings: number;
