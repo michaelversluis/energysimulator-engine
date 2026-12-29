@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { parseAemo, parseCaiso, parseElexon, parseEnerginet, toHourly, yearSeries, SOURCES } from "../scripts/fetch-prices.mjs";
+import { parseAemo, parseCaiso, parseElexon, parseEmber, parseEnerginet, toHourly, yearSeries, SOURCES } from "../scripts/fetch-prices.mjs";
 
 test("AEMO: 5-minute interval-ending AEST stamps land in the right local hour", () => {
   const csv = "REGION,SETTLEMENTDATE,TOTALDEMAND,RRP,PERIODTYPE\n" +
@@ -42,6 +42,17 @@ test("Energinet: merges hourly Elspotprices and 15-min DayAheadPrices into UTC+1
   const s = yearSeries(toHourly([ds1, ds2]), 2025, 1);
   assert.equal(s[0], 0.745);
   assert.equal(s[1], 0.7);
+});
+
+test("Ember: UTC timestamps shift to local standard time and apply FX scaling", () => {
+  const csv = "Country,ISO3 Code,Datetime (UTC),Datetime (Local),Price (EUR/MWhe)\n" +
+    "Finland,FIN,2024-12-31 22:00:00,2025-01-01 00:00:00,40.00\n" +
+    "Finland,FIN,2024-12-31 23:00:00,2025-01-01 01:00:00,50.00\n";
+  const s = yearSeries(toHourly([parseEmber(csv, 1)]), 2025, 2);
+  assert.equal(s[0], 0.04);
+  assert.equal(s[1], 0.05);
+  const sFx = yearSeries(toHourly([parseEmber(csv, 25)]), 2025, 2);
+  assert.equal(sFx[0], 1.0);
 });
 
 test("only openly licensed countries are fetched (no ES, no GB)", () => {

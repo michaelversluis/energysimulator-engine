@@ -5,7 +5,7 @@ your use, your roof, your prices. It is the engine behind [energysimulator.eu](h
 
 - Plain JavaScript modules. No dependencies, no network calls, works in browsers and in Node.
 - Works with a yearly total or with a smart-meter export (generic CSV, HomeWizard/P1, Fluvius BE, NEM12 AU, Green Button XML US/CA, Octopus UK/EU), plus optional heat pump, EV, V2H, electric boiler, AC or other extra loads.
-- One price, day/night prices or hourly prices.
+- One price, day/night, multi-window Time-of-Use (TOU) or real 2025 hourly wholesale prices across 20 countries.
 - Says "no" when a battery does not earn itself back.
 
 ## Free for everyone
@@ -48,9 +48,9 @@ With a meter file:
 import { parseCsv, toYear } from "./sim/meter.js";
 ```
 
-Hourly prices: pass `tariff: "dynamic"` and `spot_prices`, the `hourly` list from `data/prices/<country>.json`
-(shifted to match your `import_price` and `export_price` averages, keeping the real hourly pattern).
-For southern-hemisphere countries (Australia, New Zealand, South Africa), pass `hemisphere: "south"`.
+Hourly prices: pass `tariff: "dynamic"` and `spot_prices`, the `hourly` list from `data/prices/<country>.json` (20 countries included: AT, AU, BE, CH, CZ, DE, DK, FI, FR, GR, HU, IT, LU, NL, NO, PL, PT, SE, SI, US), shifted to match your `import_price` and `export_price` averages while keeping the real hourly pattern.
+Multi-window Time-of-Use (TOU) tariffs: pass `tariff: "tou"` and `tou_schedule` — either a built-in preset key from `TOU_PRESETS` (`"uk_octopus_flux"`, `"uk_octopus_go"`, `"es_20td"`, `"us_ca_nem3"`, `"pt_trihoraria"`) or a custom array of `{ from, to, import, export?, days?: "all" | "weekday" | "weekend" }` windows. Supports asymmetric peak export prices, weekday/weekend rules, smart EV/boiler/heat-pump shifting, and optional `battery_grid_export`.
+For southern-hemisphere countries (Australia, New Zealand, South Africa, Brazil), pass `hemisphere: "south"`.
 
 Solar, tariffs & trading options:
 - `pv_existing`: `false` (default, counts panels as a new purchase) | `true` (panels are already on the roof — excludes solar purchase cost from capex, payback, `projectLifetime().total` and `compareOptions()`)

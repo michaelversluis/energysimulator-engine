@@ -3,7 +3,8 @@
 //   node scripts/fetch-prices.mjs 2025            (all countries)
 //   node scripts/fetch-prices.mjs 2025 NL AU      (selected)
 // Sources (all public, no account or API key, reuse allowed with attribution):
-//   - Europe: Energy-Charts (Fraunhofer ISE), day-ahead, CC BY 4.0.
+//   - Europe: Energy-Charts (Fraunhofer ISE), day-ahead, CC BY 4.0;
+//             Ember Energy European Wholesale Electricity Price Data (ENTSO-E), CC BY 4.0.
 //   - Nordic (DK, SE, NO): Energinet Energi Data Service (Elspotprices + DayAheadPrices), CC BY 4.0.
 //   - GB: not published (Elexon market index = third-party EPEX/Nord Pool data, outside the open licence).
 //   - AU: AEMO aggregated price and demand data, NSW1 regional reference price (5-minute),
@@ -64,6 +65,54 @@ async function energyCharts(zone, year) {
     await sleep(PAUSE_MS);
   }
   return months;
+}
+
+// ---- Ember Energy (Europe, ENTSO-E cleaned day-ahead — CC BY 4.0) ---------------------
+
+const EMBER_ZIP_URL = "https://files.ember-energy.org/public-downloads/price/outputs/european_wholesale_electricity_price_data_hourly.zip";
+let emberZipCache = null;
+
+/** Parse an Ember per-country hourly CSV (`Country,ISO3 Code,Datetime (UTC),Datetime (Local),Price (EUR/MWhe)`). */
+export function parseEmber(csv, fx = 1) {
+  const lines = String(csv || "").trim().split(/\r?\n/);
+  const head = (lines[0] || "").split(",");
+  const iUtc = head.findIndex((h) => /datetime\s*\(utc\)/i.test(h));
+  const iPrice = head.findIndex((h) => /price/i.test(h));
+  const unix_seconds = [], price = [];
+  if (iUtc < 0 || iPrice < 0) return { unix_seconds, price };
+  for (const line of lines.slice(1)) {
+    const c = line.split(",");
+    const ts = (c[iUtc] || "").trim();
+    const v = Number(c[iPrice]);
+    if (!ts || !Number.isFinite(v)) continue;
+    const ms = Date.parse(ts.replace(" ", "T") + "Z");
+    if (!Number.isFinite(ms)) continue;
+    unix_seconds.push(ms / 1000);
+    price.push(v * fx);
+  }
+  return { unix_seconds, price };
+}
+
+async function ember(fileName, year, fx = 1) {
+  if (!emberZipCache) {
+    emberZipCache = await getWithRetry(EMBER_ZIP_URL, {
+      label: "Ember hourly ZIP", binary: true,
+      ok: (b) => b[0] === 0x50 && b[1] === 0x4b, baseWait: 15_000,
+    });
+  }
+  const dir = mkdtempSync(join(tmpdir(), "ember-"));
+  try {
+    writeFileSync(join(dir, "ember.zip"), emberZipCache);
+    const csv = execFileSync("unzip", ["-p", "ember.zip", fileName], { cwd: dir, maxBuffer: 64 * 1024 * 1024 }).toString("utf8");
+    const prefix = `${year}-`, prev = `${year - 1}-12-31`;
+    const kept = [csv.split(/\r?\n/, 1)[0]];
+    for (const line of csv.split(/\r?\n/).slice(1)) {
+      if (line.includes(`,${prefix}`) || line.includes(`,${prev}`)) kept.push(line);
+    }
+    return [parseEmber(kept.join("\n"), fx)];
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 // ---- Energinet Energi Data Service (Nordic: DK1, SE3, NO2 — CC BY 4.0) -----------------
@@ -219,10 +268,23 @@ const EDS = {
   credit: () => "Energinet (energidataservice.dk), CC BY 4.0",
   utcOffset: 1,
 };
+const EMBER = {
+  source: "Ember Energy European Wholesale Electricity Price Data (sourced from ENTSO-E)",
+  license: "CC BY 4.0",
+  credit: () => "Ember Energy (ember-energy.org), CC BY 4.0",
+  currency: "EUR", kind: "day-ahead",
+};
 // GB (Elexon Market Index Data) is deliberately not listed: the BMRS open licence
 // excludes third-party rights, and the market index comes from EPEX SPOT / Nord Pool.
 export const SOURCES = {
   ...Object.fromEntries(Object.entries(ZONES).map(([cc, zone]) => [cc, { ...EC, zone, fetch: (y) => energyCharts(zone, y) }])),
+  LU: { ...EMBER, zone: "LU (DE-LU)", utcOffset: 1, fetch: (y) => ember("Luxembourg.csv", y, 1) },
+  FI: { ...EMBER, zone: "FI (Finland)", utcOffset: 2, fetch: (y) => ember("Finland.csv", y, 1) },
+  CZ: { ...EMBER, zone: "CZ (Czechia)", utcOffset: 1, currency: "CZK", kind: "day-ahead (EUR→CZK at 2025 avg 24.8)", fetch: (y) => ember("Czechia.csv", y, 24.8) },
+  HU: { ...EMBER, zone: "HU (Hungary)", utcOffset: 1, currency: "HUF", kind: "day-ahead (EUR→HUF at 2025 avg 400)", fetch: (y) => ember("Hungary.csv", y, 400) },
+  PT: { ...EMBER, zone: "PT (Portugal)", utcOffset: 0, fetch: (y) => ember("Portugal.csv", y, 1) },
+  GR: { ...EMBER, zone: "GR (Greece)", utcOffset: 2, fetch: (y) => ember("Greece.csv", y, 1) },
+  SI: { ...EMBER, zone: "SI (Slovenia)", utcOffset: 1, fetch: (y) => ember("Slovenia.csv", y, 1) },
   DK: { ...EDS, zone: "DK1 (West Denmark)", currency: "DKK", kind: "day-ahead", fetch: (y) => energinet("DK1", y, { field: "SpotPriceDKK", altField: "DayAheadPriceDKK", fx: 1 }) },
   SE: { ...EDS, zone: "SE3 (Central Sweden)", currency: "SEK", kind: "day-ahead (EUR→SEK at 2025 avg 11.05)", fetch: (y) => energinet("SE3", y, { fx: 11.05 }) },
   NO: { ...EDS, zone: "NO2 (South Norway)", currency: "NOK", kind: "day-ahead (EUR→NOK at 2025 avg 11.65)", fetch: (y) => energinet("NO2", y, { fx: 11.65 }) },

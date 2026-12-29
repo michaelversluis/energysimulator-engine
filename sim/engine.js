@@ -41,12 +41,13 @@ export const DEFAULTS = {
   capacity_min_kw: 2.5, // statutory minimum billed monthly peak in kW (2.5 kW in Flanders; 0 for pure peak billing)
   peak_shaving_kw: 0, // optional grid-import cap (kW) for battery/V2H peak shaving (0 = auto when capacity tariff > 0)
   net_metering: "none", // 'none' | 'annual' (flat tariff only)
-  tariff: "flat", // 'flat' | 'daynight' | 'dynamic'
+  tariff: "flat", // 'flat' | 'daynight' | 'tou' | 'dynamic'
   night_price: 0.22, // daynight: import price during night hours (import_price = day price)
   night_from: 23, // daynight: first night hour
   night_to: 7, // daynight: first day hour
+  tou_schedule: null, // tou: preset key in TOU_PRESETS or array of { from, to, import, export?, days?: 'all'|'weekday'|'weekend' }
   spot_prices: null, // dynamic: 8760 hourly day-ahead prices (per kWh) for the chosen country
-  battery_grid_export: false, // dynamic: allow battery to discharge spare charge back to grid at peak prices
+  battery_grid_export: false, // dynamic / tou: allow battery to discharge spare charge back to grid at peak prices
   energy_tax: 0, // per-kWh energy tax in import_price (e.g. 0.134 in NL) for double-tax trading calculations
   tax_refund_on_export: false, // dynamic + battery_grid_export: refund energy_tax on grid-to-grid battery export
   grid_charge_margin: null, // optional custom spread margin per kWh; auto-scales for high-unit currencies when null
@@ -166,10 +167,58 @@ export const GRID_CHARGE_MARGIN = 0.03;
 
 // ---- tariffs ------------------------------------------------------------
 
+/** Built-in multi-window Time-of-Use (TOU) tariff presets (representative 2025–2026 residential schedules). */
+export const TOU_PRESETS = {
+  uk_octopus_flux: {
+    label: "UK Octopus Flux (3-tier)",
+    country: "GB", currency: "£", import_price: 0.26, export_price: 0.14,
+    windows: [
+      { from: 2, to: 5, import: 0.15, export: 0.08, days: "all" },
+      { from: 16, to: 19, import: 0.37, export: 0.28, days: "all" },
+    ],
+  },
+  uk_octopus_go: {
+    label: "UK Octopus Go (night EV)",
+    country: "GB", currency: "£", import_price: 0.26, export_price: 0.15,
+    windows: [
+      { from: 0, to: 5, import: 0.08, export: 0.15, days: "all" },
+    ],
+  },
+  es_20td: {
+    label: "Spain 2.0TD (Valle / Llano / Punta)",
+    country: "ES", currency: "€", import_price: 0.18, export_price: 0.06,
+    windows: [
+      { from: 0, to: 8, import: 0.11, export: 0.06, days: "weekday" },
+      { from: 10, to: 14, import: 0.27, export: 0.06, days: "weekday" },
+      { from: 18, to: 22, import: 0.27, export: 0.06, days: "weekday" },
+      { from: 0, to: 24, import: 0.11, export: 0.06, days: "weekend" },
+    ],
+  },
+  us_ca_nem3: {
+    label: "California NEM 3.0 (TOU peak)",
+    country: "US", currency: "$", import_price: 0.28, export_price: 0.04,
+    windows: [
+      { from: 0, to: 6, import: 0.24, export: 0.03, days: "all" },
+      { from: 16, to: 21, import: 0.54, export: 0.18, days: "all" },
+    ],
+  },
+  pt_trihoraria: {
+    label: "Portugal Tri-horária",
+    country: "PT", currency: "€", import_price: 0.22, export_price: 0.06,
+    windows: [
+      { from: 22, to: 8, import: 0.13, export: 0.06, days: "all" },
+      { from: 9, to: 12, import: 0.31, export: 0.06, days: "weekday" },
+      { from: 18, to: 21, import: 0.31, export: 0.06, days: "weekday" },
+    ],
+  },
+};
+
 /**
  * Per 15-minute step import and export prices for the chosen tariff, or null for the flat
  * tariff (one price all year, the original model).
  * - daynight: import_price by day, night_price between night_from and night_to; export flat.
+ * - tou: multi-window Time-of-Use schedule (preset key in TOU_PRESETS or array of window rules)
+ *   supporting asymmetric import/export prices and weekday/weekend schedules.
  * - dynamic: real hourly day-ahead prices (spot_prices, 8760 values) shifted so that the year
  *   average equals the visitor's own import / export price. The hourly pattern is real; the
  *   level (taxes, supplier margin) stays the visitor's.
@@ -187,6 +236,44 @@ export function stepPrices(input) {
       exp[i] = input.export_price - fee;
     }
     return { imp, exp };
+  }
+  if (input.tariff === "tou") {
+    const preset = typeof input.tou_schedule === "string" ? TOU_PRESETS[input.tou_schedule] : null;
+    const windows = Array.isArray(input.tou_schedule) ? input.tou_schedule : preset ? preset.windows : null;
+    if (windows && windows.length) {
+      const baseImp = preset ? preset.import_price : input.import_price;
+      const baseExp = preset ? preset.export_price : input.export_price;
+      const imp = new Float64Array(n), exp = new Float64Array(n);
+      // Precompute 24h weekday & weekend lookup tables for speed.
+      const wdImp = new Float64Array(24).fill(baseImp), wdExp = new Float64Array(24).fill(baseExp);
+      const weImp = new Float64Array(24).fill(baseImp), weExp = new Float64Array(24).fill(baseExp);
+      for (const w of windows) {
+        if (!w || typeof w !== "object") continue;
+        const from = Number(w.from), to = Number(w.to);
+        const wImp = Number(w.import);
+        const wExp = w.export != null ? Number(w.export) : null;
+        if (!Number.isFinite(from) || !Number.isFinite(to) || !Number.isFinite(wImp)) continue;
+        const dMode = w.days || "all";
+        for (let h = 0; h < 24; h++) {
+          const hit = (from === 0 && to >= 24) || (from < to ? (h >= from && h < to) : from > to ? (h >= from || h < to) : false);
+          if (!hit) continue;
+          if (dMode === "all" || dMode === "weekday") { wdImp[h] = wImp; if (wExp !== null && Number.isFinite(wExp)) wdExp[h] = wExp; }
+          if (dMode === "all" || dMode === "weekend") { weImp[h] = wImp; if (wExp !== null && Number.isFinite(wExp)) weExp[h] = wExp; }
+        }
+      }
+      for (let d = 0; d < DAYS; d++) {
+        const isWe = (d + 3) % 7 >= 5;
+        const hImp = isWe ? weImp : wdImp;
+        const hExp = isWe ? weExp : wdExp;
+        const base = d * STEPS_PER_DAY;
+        for (let s = 0; s < STEPS_PER_DAY; s++) {
+          const h = s >> 2;
+          imp[base + s] = hImp[h];
+          exp[base + s] = hExp[h] - fee;
+        }
+      }
+      return { imp, exp };
+    }
   }
   if (input.tariff === "dynamic" && input.spot_prices && input.spot_prices.length >= DAYS * 24) {
     const spot = input.spot_prices;
@@ -438,7 +525,7 @@ function addHeatPumpLoad(load, annualKwh, type, prices, tariff, hemi, tempFn = n
   }
   const heatTotal = isHybrid ? annualKwh : annualKwh * 0.85;
   const dhwTotal = annualKwh - heatTotal;
-  const useDynamic = isSmart && tariff === "dynamic" && !!prices;
+  const useDynamic = isSmart && (tariff === "dynamic" || tariff === "tou") && !!prices;
 
   for (let d = 0; d < DAYS; d++) {
     const baseIdx = d * STEPS_PER_DAY;
@@ -488,14 +575,14 @@ function addBoilerLoad(load, sun, annualKwh, mode, prices, tariff, nightFrom, ni
       }
       // Top up remaining daily hot-water need from the grid (winter, cloudy days, or no PV).
       if (rem > 1e-12) {
-        const fallback = tariff === "dynamic" && prices
+        const fallback = (tariff === "dynamic" || tariff === "tou") && prices
           ? cheapestStepsOfDay(prices, baseIdx)
           : tariff === "daynight" ? nSteps : EVENING_STEPS;
         placeDailyEnergy(load, baseIdx, rem, fallback, BOILER_MAX_STEP_KWH);
       }
     } else {
-      // Night timer (or cheapest dynamic hours when on dynamic tariff).
-      const pref = tariff === "dynamic" && prices
+      // Night timer (or cheapest hours when on dynamic / TOU tariff).
+      const pref = (tariff === "dynamic" || tariff === "tou") && prices
         ? cheapestStepsOfDay(prices, baseIdx)
         : tariff === "daynight" ? nSteps : NIGHT_TIMER_STEPS;
       placeDailyEnergy(load, baseIdx, rem, pref, BOILER_MAX_STEP_KWH);
@@ -538,12 +625,12 @@ function addEvLoad(load, sun, annualKwh, mode, powerKw, prices, tariff, nightFro
         }
       }
       if (rem > 1e-12) {
-        const fallback = tariff === "dynamic" && prices
+        const fallback = (tariff === "dynamic" || tariff === "tou") && prices
           ? cheapestStepsOfDay(prices, baseIdx)
           : tariff === "daynight" ? nSteps : eveStart;
         placeDailyEnergy(load, baseIdx, rem, fallback, maxPerStep);
       }
-    } else if (mode === "smart" && tariff === "dynamic" && prices) {
+    } else if (mode === "smart" && (tariff === "dynamic" || tariff === "tou") && prices) {
       placeDailyEnergy(load, baseIdx, rem, cheapestStepsOfDay(prices, baseIdx), maxPerStep);
     } else if (mode === "night" || (mode === "smart" && tariff === "daynight")) {
       placeDailyEnergy(load, baseIdx, rem, tariff === "daynight" ? nSteps : nightStart, maxPerStep);
@@ -843,7 +930,7 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
         const q85Exp = expBuf[Math.floor(STEPS_PER_DAY * 0.85)];
         const maxSellEff = maxExp + taxRefund;
         if (maxSellEff > peakVal) peakVal = maxSellEff;
-        highExp = q85Exp;
+        highExp = Math.max(q85Exp, maxExp - 0.25 * (maxExp - dayMinExp));
       }
       const rt = cap > 0 ? BATTERY.roundTrip : V2H_ROUND_TRIP;
       arbitrage = peakVal * rt - min > margin;
@@ -1130,7 +1217,7 @@ export function simulate(raw) {
     const excessKw = peakTargetKw > 0 ? Math.max(0, pvPeaks.avgPeakKw - peakTargetKw) : 0;
     return {
       margin,
-      gridExport: !!(prices && input.battery_grid_export && input.tariff === "dynamic"),
+      gridExport: !!(prices && input.battery_grid_export && (input.tariff === "dynamic" || input.tariff === "tou")),
       energyTax: Math.max(0, Number(input.energy_tax) || 0),
       taxRefundOnExport: !!input.tax_refund_on_export,
       peakTargetKw,
@@ -1374,7 +1461,7 @@ export function compareOptions(raw, { result = null, verdict = null } = {}) {
     });
   }
   if (input.ev_kwh > 0 && (input.ev_charging === "evening" || input.ev_charging === "night")) {
-    const targetMode = input.tariff === "dynamic" ? "smart" : (input.pv_kwp > 0 ? "daytime" : "smart");
+    const targetMode = (input.tariff === "dynamic" || input.tariff === "tou") ? "smart" : (input.pv_kwp > 0 ? "daytime" : "smart");
     const alt = simulate({ ...input, battery_kwh: 0, ev_charging: targetMode });
     const saving = Math.max(0, noBatCost - alt.pv.cost);
     if (saving > minSaving) {

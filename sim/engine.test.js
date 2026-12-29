@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { simulate, buildYear, dispatch, sweepBattery, dayView, monthlyPeaks, isV2hPluggedIn, resolveLocalTemp, dailyOutdoorTemp, heatPumpCop, dailySolarCloud, isDstDay, solarShape, tiltSeasonFactor, compareOptions, projectLifetime, CURRENCIES, DAYS, STEPS_PER_DAY } from "./engine.js";
+import { simulate, buildYear, dispatch, sweepBattery, dayView, monthlyPeaks, isV2hPluggedIn, resolveLocalTemp, dailyOutdoorTemp, heatPumpCop, dailySolarCloud, isDstDay, solarShape, tiltSeasonFactor, compareOptions, projectLifetime, CURRENCIES, TOU_PRESETS, DAYS, STEPS_PER_DAY } from "./engine.js";
 
 const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg}: ${a} vs ${b}`);
 
@@ -655,4 +655,48 @@ test("projectLifetime subtracts annual maintenance and discounted inverter repla
   const disc = projectLifetime({ ...cfg, interest_pct: 4, inverter_replacement_cost: 1200, inverter_replacement_year: 12 });
   const discBase = projectLifetime({ ...cfg, interest_pct: 4 });
   near(discBase.total.netValue - disc.total.netValue, 1200 / Math.pow(1.04, 12), 1e-6, "discounted inverter replacement");
+});
+
+test("multi-window Time-of-Use (TOU) supports 3-tier asymmetric export, weekend rules and smart EV shifting", () => {
+  // 1. UK Octopus Flux preset: cheap 02-05, peak 16-19 with high £0.28 export
+  const fluxP = stepPrices({ tariff: "tou", tou_schedule: "uk_octopus_flux" });
+  assert.ok(fluxP, "TOU preset produces stepPrices");
+  near(fluxP.imp[3 * 4], 0.15, 1e-9, "Flux 03:00 cheap import");
+  near(fluxP.exp[3 * 4], 0.08, 1e-9, "Flux 03:00 cheap export");
+  near(fluxP.imp[12 * 4], 0.26, 1e-9, "Flux 12:00 day import");
+  near(fluxP.imp[17 * 4], 0.37, 1e-9, "Flux 17:00 peak import");
+  near(fluxP.exp[17 * 4], 0.28, 1e-9, "Flux 17:00 peak export");
+
+  // Battery earns significantly more with Flux peak export enabled vs off
+  const fluxHold = simulate({ consumption_kwh: 4000, pv_kwp: 4, yield_kwh_per_kwp: 900, battery_kwh: 10, tariff: "tou", tou_schedule: "uk_octopus_flux", battery_grid_export: false, currency: "£" });
+  const fluxExport = simulate({ consumption_kwh: 4000, pv_kwp: 4, yield_kwh_per_kwp: 900, battery_kwh: 10, tariff: "tou", tou_schedule: "uk_octopus_flux", battery_grid_export: true, currency: "£" });
+  assert.ok(fluxHold.battery.gridCharged > 500, "battery grid-charges during cheap 02-05 Flux window");
+  assert.ok(fluxExport.battery.gridExported > 200, "battery exports spare charge during 16-19 peak export window");
+  assert.ok(fluxExport.battery.saving > fluxHold.battery.saving, "Flux peak export raises annual battery saving");
+
+  // 2. Spain 2.0TD preset: weekday 3-tier (Valle/Llano/Punta), weekend all Valle (€0.11)
+  const esP = stepPrices({ tariff: "tou", tou_schedule: "es_20td" });
+  // Day 0 = Thursday (weekday), Day 2 = Saturday (weekend)
+  near(esP.imp[0 * 96 + 3 * 4], 0.11, 1e-9, "Spain Thu 03:00 Valle");
+  near(esP.imp[0 * 96 + 11 * 4], 0.27, 1e-9, "Spain Thu 11:00 Punta");
+  near(esP.imp[0 * 96 + 15 * 4], 0.18, 1e-9, "Spain Thu 15:00 Llano");
+  near(esP.imp[2 * 96 + 11 * 4], 0.11, 1e-9, "Spain Sat 11:00 all-day Valle");
+  near(esP.imp[2 * 96 + 19 * 4], 0.11, 1e-9, "Spain Sat 19:00 all-day Valle");
+
+  // 3. Smart EV charging on UK Octopus Go shifts into 00-05 cheap window and cuts bill sharply vs evening
+  const evEve = simulate({ consumption_kwh: 3500, pv_kwp: 0, battery_kwh: 0, ev_kwh: 2500, ev_charging: "evening", tariff: "tou", tou_schedule: "uk_octopus_go", currency: "£" });
+  const evSmart = simulate({ consumption_kwh: 3500, pv_kwp: 0, battery_kwh: 0, ev_kwh: 2500, ev_charging: "smart", tariff: "tou", tou_schedule: "uk_octopus_go", currency: "£" });
+  assert.ok(evEve.base.cost - evSmart.base.cost > 350, "smart EV on Octopus Go saves >£350/yr vs evening");
+
+  // 4. Custom window array with midnight wrap and feed_in_fee
+  const custP = stepPrices({
+    tariff: "tou", import_price: 0.30, export_price: 0.10, feed_in_fee: 0.02,
+    tou_schedule: [{ from: 22, to: 6, import: 0.12, export: 0.05 }, { from: 17, to: 20, import: 0.45, export: 0.25 }],
+  });
+  near(custP.imp[23 * 4], 0.12, 1e-9, "midnight wrap 23:00");
+  near(custP.imp[5 * 4], 0.12, 1e-9, "midnight wrap 05:00");
+  near(custP.imp[12 * 4], 0.30, 1e-9, "fallback base import 12:00");
+  near(custP.exp[12 * 4], 0.08, 1e-9, "fallback base export minus feed_in_fee");
+  near(custP.exp[18 * 4], 0.23, 1e-9, "peak export minus feed_in_fee");
+  assert.ok(Object.keys(TOU_PRESETS).length >= 5, "at least 5 TOU presets exported");
 });

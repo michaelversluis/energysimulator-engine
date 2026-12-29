@@ -4,7 +4,27 @@ export const GRID_CHARGE_MARGIN: number;
 
 export type ProfileName = "home" | "home_wfh" | "business";
 export type NetMeteringMode = "none" | "annual";
-export type TariffMode = "flat" | "daynight" | "dynamic";
+export type TariffMode = "flat" | "daynight" | "tou" | "dynamic";
+export type TouPresetName = "uk_octopus_flux" | "uk_octopus_go" | "es_20td" | "us_ca_nem3" | "pt_trihoraria";
+
+export interface TouWindow {
+  from: number;
+  to: number;
+  import: number;
+  export?: number;
+  days?: "all" | "weekday" | "weekend";
+}
+
+export interface TouPreset {
+  label: string;
+  country: string;
+  currency: string;
+  import_price: number;
+  export_price: number;
+  windows: TouWindow[];
+}
+
+export const TOU_PRESETS: Record<TouPresetName, TouPreset>;
 export type VerdictAnswer = "yes" | "maybe" | "no";
 export type Hemisphere = "north" | "south";
 export type PvOrientation = "south" | "east_west" | "flat" | "east" | "west";
@@ -65,6 +85,7 @@ export interface SimulationInput {
   night_price?: number;
   night_from?: number;
   night_to?: number;
+  tou_schedule?: TouPresetName | TouWindow[] | null;
   spot_prices?: ArrayLike<number> | null;
   battery_grid_export?: boolean;
   energy_tax?: number;
@@ -131,6 +152,7 @@ export interface ResolvedSimulationInput {
   night_price: number;
   night_from: number;
   night_to: number;
+  tou_schedule: TouPresetName | TouWindow[] | null;
   spot_prices: ArrayLike<number> | null;
   battery_grid_export: boolean;
   energy_tax: number;
