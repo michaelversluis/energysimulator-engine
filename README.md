@@ -1,5 +1,7 @@
 # Energy Simulator engine
 
+[![npm version](https://img.shields.io/npm/v/energysimulator-engine)](https://www.npmjs.com/package/energysimulator-engine) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 Is a home battery worth it? This engine answers that with a full year of 15-minute steps:
 your use, your roof, your prices. It is the engine behind [energysimulator.eu](https://energysimulator.eu).
 
@@ -27,10 +29,16 @@ To open the example, run `python3 -m http.server` in this folder and go to
 
 ## Use in code
 
-Install directly from GitHub (`npm install github:michaelversluis/energysimulator-engine`), or import `sim/engine.js` directly:
+Install from npm:
+
+```bash
+npm install energysimulator-engine
+```
+
+Or import `sim/engine.js` directly in the browser / Node (zero dependencies):
 
 ```js
-import { batteryVerdict, simulate } from "./sim/engine.js";
+import { batteryVerdict, simulate } from "energysimulator-engine";
 
 const home = {
   consumption_kwh: 3500, pv_kwp: 4, yield_kwh_per_kwp: 950,
@@ -45,7 +53,7 @@ const year = simulate({ ...home, battery_kwh: 5 }); // costs, savings, self-suff
 With a meter file:
 
 ```js
-import { parseCsv, toYear } from "./sim/meter.js";
+import { parseCsv, toYear } from "energysimulator-engine/meter";
 ```
 
 Hourly prices: pass `tariff: "dynamic"` and `spot_prices`, the `hourly` list from `data/prices/<country>.json` (20 countries included: AT, AU, BE, CH, CZ, DE, DK, FI, FR, GR, HU, IT, LU, NL, NO, PL, PT, SE, SI, US), shifted to match your `import_price` and `export_price` averages while keeping the real hourly pattern.
