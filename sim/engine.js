@@ -34,9 +34,13 @@ export const DEFAULTS = {
   solar_weather: true, // realistic deterministic cloudiness on solar (false = smooth clear-sky)
   dst: true, // shift solar noon by +1 h in summer (Daylight Saving Time)
   battery_kwh: 0,
-  battery_max_kw: 0, // optional max battery charge/discharge power in kW (0 = auto 0.5C; e.g. 0.8 for an 800 W plug-in battery)
+  battery_max_kw: 0, // optional max battery charge/discharge power in kW (0 = auto 0.5C; e.g. 0.8 for an 800 W plug-in battery; up to 100 kW)
   curtail_negative: false, // curtail solar surplus to 0 kW during steps with negative effective export price
   max_export_kw: null, // optional grid export limit in kW (null = unlimited, 0 = zero-export, e.g. 5 for 5 kW cap)
+  backup_reserve_pct: 0, // percentage of battery_kwh reserved for grid outages (0..80; untouched during normal grid-connected operation)
+  grid_outage_hours_per_day: 0, // average daily grid outage duration in hours (0..18; deterministic evening-weighted schedule)
+  generator_price_per_kwh: 0, // optional backup petrol/diesel generator fuel cost per kWh during grid outages (local currency)
+  essential_load_kw: 0.4, // essential emergency load in kW (fridge, Wi-Fi, lights, pump) for backup survival hours
   import_price: 0.3,
   export_price: 0.08,
   feed_in_fee: 0, // per-kWh export fee (e.g. NL terugleverkosten), deducted on every exported kWh
@@ -112,6 +116,8 @@ export const CURRENCIES = [
   { code: "SGD", symbol: "S$", name: "Singapore Dollar" },
   { code: "ILS", symbol: "₪", name: "Israeli Shekel" },
   { code: "THB", symbol: "฿", name: "Thai Baht" },
+  { code: "KES", symbol: "KSh", name: "Kenyan Shilling" },
+  { code: "NGN", symbol: "₦", name: "Nigerian Naira" },
 ];
 
 export const APPLIANCE_PRESETS = {
@@ -162,6 +168,32 @@ export function monthlyPeaks(importSeries, minKw = 2.5) {
   const avgPeakKw = peaks.reduce((a, b) => a + b, 0) / 12;
   const avgBilledKw = billed.reduce((a, b) => a + b, 0) / 12;
   return { peaks, billed, avgPeakKw, avgBilledKw };
+}
+
+/**
+ * Build a deterministic 365×96 (15-minute) grid-outage mask (1 = grid down, 0 = grid up).
+ * Places exactly `Math.round(hoursPerDay * 4)` outage steps per day centered around the
+ * evening peak (18:00–22:00) with a balanced 5-day ±2 h rotation so outages realistically
+ * exercise late-afternoon solar curtailment, evening peak load, and post-discharge backup
+ * reserve while keeping total annual outage hours exact (`round(hoursPerDay * 4) * 0.25 * 365`).
+ */
+export function buildOutageMask(hoursPerDay) {
+  const n = DAYS * STEPS_PER_DAY;
+  const mask = new Uint8Array(n);
+  const h = Math.max(0, Math.min(18, Number(hoursPerDay) || 0));
+  const dailySteps = Math.round(h * 4);
+  if (dailySteps <= 0) return mask;
+  for (let d = 0; d < DAYS; d++) {
+    const shift = (((d * 7) % 5) - 2) * 4; // -8, -4, 0, +4, +8 steps (±2 h)
+    const center = 80 + shift; // 20:00 ± 2 h (18:00–22:00 at 4 h/day)
+    const start = center - Math.floor(dailySteps / 2);
+    const base = d * STEPS_PER_DAY;
+    for (let k = 0; k < dailySteps; k++) {
+      const s = ((start + k) % STEPS_PER_DAY + STEPS_PER_DAY) % STEPS_PER_DAY;
+      mask[base + s] = 1;
+    }
+  }
+  return mask;
 }
 
 // Grid charging only when the day's price spread pays for the round-trip loss with this
@@ -864,7 +896,11 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
   const n = load.length;
   const cap = batteryKwh;
   const minSoc = (BATTERY.minSocPct / 100) * cap;
-  const customBatKw = opts && Number(opts.batteryMaxKw) > 0 ? Math.min(50, Number(opts.batteryMaxKw)) : 0;
+  const backupReservePct = opts && Number(opts.backupReservePct) > 0 ? Math.min(80, Number(opts.backupReservePct)) : 0;
+  const backupReserveKwh = cap * (backupReservePct / 100);
+  const normalMinSoc = Math.max(minSoc, backupReserveKwh);
+  const outageMask = opts && opts.outageMask && opts.outageMask.length >= n ? opts.outageMask : null;
+  const customBatKw = opts && Number(opts.batteryMaxKw) > 0 ? Math.min(100, Number(opts.batteryMaxKw)) : 0;
   const maxEnergyPerStep = cap > 0 ? (customBatKw > 0 ? customBatKw : cap * BATTERY.powerFactorC) * STEP_H : 0;
   const curtailNeg = !!(opts && opts.curtailNegative);
   const flatNetExport = opts && opts.flatNetExport != null && Number.isFinite(Number(opts.flatNetExport)) ? Number(opts.flatNetExport) : null;
@@ -882,8 +918,8 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
   // Reserve energy proportional to actual excess peak power, exclusively for peak shaving.
   const reqReserve = opts && opts.peakReserveKwh > 0 ? Number(opts.peakReserveKwh) : 0;
   const fullPeakReserveSoc = peakLimitStep > 0 && cap > 0
-    ? minSoc + Math.min(cap - minSoc, reqReserve > 0 ? reqReserve / eff : Math.min(0.25 * (cap - minSoc), 1.5))
-    : minSoc;
+    ? normalMinSoc + Math.min(cap - normalMinSoc, reqReserve > 0 ? reqReserve / eff : Math.min(0.25 * (cap - normalMinSoc), 1.5))
+    : normalMinSoc;
   let peakReserveSoc = fullPeakReserveSoc;
   const v2hPeakReserve = peakLimitStep > 0 && v2hCap > 0
     ? Math.min(v2hCap, reqReserve > 0 && cap === 0 ? reqReserve / v2hEff : Math.min(0.2 * v2hCap, 2.0))
@@ -892,9 +928,10 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
   const taxRefund = allowGridExport && opts.taxRefundOnExport ? Math.max(0, Number(opts.energyTax) || 0) : 0;
   const margin = opts && opts.margin != null ? Math.max(0, Number(opts.margin)) : GRID_CHARGE_MARGIN;
 
-  let soc = peakLimitStep > 0 && cap > 0 ? fullPeakReserveSoc : minSoc, solarSoc = 0;
+  let soc = peakLimitStep > 0 && cap > 0 ? fullPeakReserveSoc : normalMinSoc, solarSoc = 0;
   let v2hSoc = 0, v2hSolarSoc = 0;
   let produced = 0, consumed = 0, direct = 0, charged = 0, discharged = 0, solarDischarged = 0, exported = 0, imported = 0, curtailed = 0;
+  let outageLoad = 0, outageUnmet = 0;
   let gridCharged = 0, gridExported = 0, gridToGridExport = 0, solarToGridExport = 0;
   let v2hCharged = 0, v2hDischarged = 0, v2hSolarDischarged = 0, v2hGridCharged = 0;
   // Time-varying prices: per day a cheap and an expensive threshold. In cheap steps the
@@ -924,6 +961,7 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
   const importSeries = new Float64Array(n);
   const socSeries = new Float32Array(n);
   const exportSeries = new Float64Array(n);
+  const outageUnmetSeries = outageMask ? new Float64Array(n) : null;
   let cycles = 0;
 
   for (let i = 0; i < n; i++) {
@@ -934,7 +972,7 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
       // on dark winter days hold the full peak-shaving reserve ready.
       let daySunSurplus = 0;
       for (let k = 0; k < STEPS_PER_DAY; k++) daySunSurplus += Math.max(0, sun[i + k] - load[i + k]);
-      peakReserveSoc = Math.max(minSoc, fullPeakReserveSoc - daySunSurplus * eff);
+      peakReserveSoc = Math.max(normalMinSoc, fullPeakReserveSoc - daySunSurplus * eff);
     }
     if (prices && hasStorage && stepInDay === 0) {
       // Cheap = within the lowest quarter of both the day's price range and its sorted steps
@@ -968,6 +1006,91 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
     const l = load[i], p = sun[i];
     produced += p;
     consumed += l;
+
+    // Grid outage step: no grid import or grid export; dynamic arbitrage disabled.
+    if (outageMask && outageMask[i]) {
+      outageLoad += l;
+      const stepHasStorage = cap > 0 || v2hHere;
+      if (!stepHasStorage) {
+        // Standard grid-tied PV inverter without battery shuts down during blackouts (anti-islanding).
+        curtailed += p;
+        outageUnmet += l;
+        outageUnmetSeries[i] = l;
+        importSeries[i] = 0;
+        exportSeries[i] = 0;
+        socSeries[i] = 0;
+        continue;
+      }
+      // Hybrid EPS / off-grid island mode: solar powers load directly & charges storage,
+      // storage discharges all the way down to 0 kWh (unlocking backup reserve), excess solar is curtailed.
+      const used = Math.min(l, p);
+      direct += used;
+      let surplus = p - used;
+      let deficit = l - used;
+      let stepCharged = 0;
+      let v2hStepCharged = 0;
+
+      if (cap > 0 && surplus > 0) {
+        const room = (cap - soc) / eff;
+        const take = Math.min(surplus, room, maxEnergyPerStep);
+        if (take > 0) {
+          soc += take * eff;
+          solarSoc += take * eff;
+          charged += take;
+          surplus -= take;
+          stepCharged = take;
+        }
+      }
+      if (v2hHere && surplus > 0) {
+        const room = (v2hCap - v2hSoc) / v2hEff;
+        const take = Math.min(surplus, room, v2hMaxStep);
+        if (take > 0) {
+          v2hSoc += take * v2hEff;
+          v2hSolarSoc += take * v2hEff;
+          v2hCharged += take;
+          surplus -= take;
+          v2hStepCharged = take;
+        }
+      }
+      if (deficit > 0) {
+        if (cap > 0 && stepCharged === 0) {
+          const avail = Math.max(0, soc * eff);
+          const give = Math.min(deficit, avail, maxEnergyPerStep);
+          if (give > 0) {
+            const draw = give / eff;
+            const solarFrac = soc > 0 ? Math.min(1, solarSoc / soc) : 0;
+            soc = Math.max(0, soc - draw);
+            solarSoc = Math.max(0, solarSoc - draw * solarFrac);
+            discharged += give;
+            solarDischarged += give * solarFrac;
+            deficit -= give;
+          }
+        }
+        if (v2hHere && deficit > 0 && v2hStepCharged === 0) {
+          const avail = Math.max(0, v2hSoc * v2hEff);
+          const give = Math.min(deficit, avail, v2hMaxStep);
+          if (give > 0) {
+            const draw = give / v2hEff;
+            const solarFrac = v2hSoc > 0 ? Math.min(1, v2hSolarSoc / v2hSoc) : 0;
+            v2hSoc = Math.max(0, v2hSoc - draw);
+            v2hSolarSoc = Math.max(0, v2hSolarSoc - draw * solarFrac);
+            v2hDischarged += give;
+            v2hSolarDischarged += give * solarFrac;
+            deficit -= give;
+          }
+        }
+      }
+      if (surplus > 0) curtailed += surplus;
+      if (deficit > 0) {
+        outageUnmet += deficit;
+        outageUnmetSeries[i] = deficit;
+      }
+      importSeries[i] = 0;
+      exportSeries[i] = 0;
+      socSeries[i] = cap > 0 ? soc / cap : (v2hCap > 0 ? v2hSoc / v2hCap : 0);
+      continue;
+    }
+
     const used = Math.min(l, p);
     direct += used;
     let surplus = p - used;
@@ -1006,11 +1129,11 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
     if (wasPeak) {
       let needShave = deficit - peakLimitStep;
       if (cap > 0 && needShave > 0) {
-        const avail = Math.max(0, (soc - minSoc) * eff);
+        const avail = Math.max(0, (soc - normalMinSoc) * eff);
         const give = Math.min(needShave, avail, maxEnergyPerStep);
         if (give > 0) {
           const draw = give / eff;
-          const usable = soc - minSoc;
+          const usable = soc - normalMinSoc;
           const solarFrac = usable > 0 ? Math.min(1, solarSoc / usable) : 0;
           soc -= draw;
           solarSoc = Math.max(0, solarSoc - draw * solarFrac);
@@ -1042,7 +1165,7 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
       const gridHeadroom = peakLimitStep > 0 ? Math.max(0, peakLimitStep - deficit) : Infinity;
       let remHeadroom = gridHeadroom;
       if (cap > 0 && stepDischarged === 0 && remHeadroom > 1e-9) {
-        const target = Math.max(minSoc, cap - surplusRest[i] * eff);
+        const target = Math.max(normalMinSoc, cap - surplusRest[i] * eff);
         const room = Math.max(0, target - soc) / eff;
         const take = Math.min(room, maxEnergyPerStep - stepCharged, remHeadroom);
         if (take > 0) {
@@ -1088,6 +1211,21 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
       }
     }
 
+    // 3c. Backup reserve top-up: after recovering from an outage, restore stationary battery
+    // up to backupReserveKwh (from solar surplus first in step 1, then grid up to maxEnergyPerStep).
+    if (backupReserveKwh > 0 && cap > 0 && stepDischarged === 0 && soc < backupReserveKwh - 1e-9) {
+      const headroom = peakLimitStep > 0 ? Math.max(0, peakLimitStep - deficit) : Infinity;
+      const room = (backupReserveKwh - soc) / eff;
+      const take = Math.min(room, maxEnergyPerStep - stepCharged, headroom);
+      if (take > 0) {
+        soc += take * eff;
+        charged += take;
+        gridCharged += take;
+        deficit += take;
+        stepCharged += take;
+      }
+    }
+
     // 4. Normal discharge to cover remaining load (skipped during active peak-shaving steps so
     // the battery holds the peak limit across the whole event instead of draining in hour 1).
     if (deficit > 0 && !cheap && !wasPeak) {
@@ -1096,7 +1234,7 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
         const give = Math.min(deficit, avail, maxEnergyPerStep - stepDischarged);
         if (give > 0) {
           const draw = give / eff;
-          const usable = soc - minSoc;
+          const usable = soc - normalMinSoc;
           const solarFrac = usable > 0 ? Math.min(1, solarSoc / usable) : 0;
           soc -= draw;
           solarSoc = Math.max(0, solarSoc - draw * solarFrac);
@@ -1125,10 +1263,10 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
     // and only when export revenue (including any double-tax refund on grid-charged kWh) beats cost.
     if (allowGridExport && !cheap && stepCharged === 0 && prices.exp[i] >= highExp && prices.exp[i] > 0) {
       const remPower = maxEnergyPerStep - stepDischarged;
-      const keepSoc = Math.max(peakReserveSoc, minSoc + Math.min(cap - minSoc, deficitRest[i] / eff));
+      const keepSoc = Math.max(peakReserveSoc, normalMinSoc + Math.min(cap - normalMinSoc, deficitRest[i] / eff));
       const spareSoc = Math.max(0, soc - keepSoc);
       if (remPower > 0 && spareSoc > 1e-9) {
-        const gridSoc = Math.max(0, (soc - minSoc) - solarSoc);
+        const gridSoc = Math.max(0, (soc - normalMinSoc) - solarSoc);
         const canSellGrid = gridSoc > 1e-9 && (prices.exp[i] + taxRefund) * BATTERY.roundTrip - dayMinImp > margin;
         const canSellSolar = solarSoc > 1e-9 && prices.exp[i] * BATTERY.roundTrip - Math.max(0, dayMinExp) > margin;
         const sellableSoc = (canSellGrid ? gridSoc : 0) + (canSellSolar ? solarSoc : 0);
@@ -1166,7 +1304,7 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
   }
   if (cap > 0) cycles = discharged / (cap * (1 - BATTERY.minSocPct / 100));
 
-  return { produced, consumed, direct, charged, discharged, solarDischarged, exported, imported, curtailed, gridCharged, gridExported, gridToGridExport, solarToGridExport, v2hCharged, v2hDischarged, v2hSolarDischarged, v2hGridCharged, cycles, importSeries, exportSeries, socSeries };
+  return { produced, consumed, direct, charged, discharged, solarDischarged, exported, imported, curtailed, outageLoad, outageUnmet, gridCharged, gridExported, gridToGridExport, solarToGridExport, v2hCharged, v2hDischarged, v2hSolarDischarged, v2hGridCharged, cycles, importSeries, exportSeries, socSeries, outageUnmetSeries };
 }
 
 function costOfSeries(r, prices, taxRefund = 0) {
@@ -1218,7 +1356,7 @@ export function simulate(raw) {
   // with measured solar the "before" picture is the home as measured, not a home without panels
   const zeroSun = measuredSun || new Float64Array(load.length);
 
-  // Auto-scale grid-charge margin for high-unit currencies (JPY, HUF, PLN, SEK, INR, ...)
+  // Auto-scale grid-charge margin for high-unit currencies (JPY, HUF, PLN, SEK, INR, KES, NGN, ...)
   const margin = input.grid_charge_margin != null
     ? Math.max(0, Number(input.grid_charge_margin))
     : (input.import_price > 1 ? input.import_price * 0.1 : GRID_CHARGE_MARGIN);
@@ -1229,16 +1367,34 @@ export function simulate(raw) {
   const v2hKwh = v2hEnabled ? Math.max(0, Number(input.v2h_kwh) || 0) : 0;
   const v2hPowerKw = Math.max(1.4, Math.min(22, Number(input.v2h_power_kw) || 7.4));
   const v2hSchedule = input.v2h_schedule || "workdays";
-  const batteryMaxKw = Number(input.battery_max_kw) > 0 ? Math.min(50, Number(input.battery_max_kw)) : 0;
+  const batteryKwh = Math.max(0, Number(input.battery_kwh) || 0);
+  const batteryMaxKw = Number(input.battery_max_kw) > 0 ? Math.min(100, Number(input.battery_max_kw)) : 0;
+  const backupReservePct = Math.max(0, Math.min(80, Number(input.backup_reserve_pct) || 0));
+  const outageHoursPerDay = Math.max(0, Math.min(18, Number(input.grid_outage_hours_per_day) || 0));
+  const outageDailySteps = Math.round(outageHoursPerDay * 4);
+  const outageHoursPerYear = outageDailySteps * STEP_H * DAYS;
+  const outageMask = outageDailySteps > 0 ? buildOutageMask(outageHoursPerDay) : null;
+  const generatorPrice = Math.max(0, Number(input.generator_price_per_kwh) || 0);
+  const essentialLoadKw = input.essential_load_kw == null
+    ? DEFAULTS.essential_load_kw
+    : (Number.isFinite(Number(input.essential_load_kw)) ? Math.max(0, Number(input.essential_load_kw)) : DEFAULTS.essential_load_kw);
+  // When generator_price_per_kwh > 0, outage steps shift from grid import to generator fuel cost so
+  // battery savings honestly capture avoided diesel/petrol cost. When generator_price_per_kwh === 0,
+  // grid-connected billing stays untouched (so blackouts never artificially reduce electricity bills),
+  // while a clean resilience pass computes backup.outageCoveredPct & outageUnmetKwh.
+  const useOutageInCost = !!(outageMask && generatorPrice > 0);
   const curtailNeg = !!input.curtail_negative && (!!prices || input.net_metering !== "annual");
   const maxExportKw = input.max_export_kw != null && input.max_export_kw !== "" && Number.isFinite(Number(input.max_export_kw)) && Number(input.max_export_kw) >= 0
     ? Number(input.max_export_kw)
     : null;
   const flatNetExport = (Number(input.export_price) || 0) - Math.max(0, Number(input.feed_in_fee) || 0);
   const gridLimitOpts = (curtailNeg || maxExportKw !== null) ? { curtailNegative: curtailNeg, maxExportKw, flatNetExport } : null;
+  const baseGridOpts = measuredSun ? gridLimitOpts : null;
+  const baseOpts = useOutageInCost ? { ...(baseGridOpts || {}), outageMask } : baseGridOpts;
+  const pvOpts = useOutageInCost ? { ...(gridLimitOpts || {}), outageMask } : gridLimitOpts;
 
-  const base = dispatch(load, zeroSun, 0, prices, measuredSun ? gridLimitOpts : null);
-  const pvOnly = dispatch(load, sun, 0, prices, gridLimitOpts);
+  const base = dispatch(load, zeroSun, 0, prices, baseOpts);
+  const pvOnly = dispatch(load, sun, 0, prices, pvOpts);
 
   const basePeaks = monthlyPeaks(base.importSeries, minPeakKw);
   const pvPeaks = monthlyPeaks(pvOnly.importSeries, minPeakKw);
@@ -1248,7 +1404,8 @@ export function simulate(raw) {
     if (!(capRate > 0)) return 0;
     const batPower = batKwh > 0 ? (batteryMaxKw > 0 ? batteryMaxKw : batKwh * BATTERY.powerFactorC) : 0;
     const storPower = batPower + (carKwh > 0 ? v2hPowerKw : 0);
-    const storUsable = batKwh * (1 - BATTERY.minSocPct / 100) + carKwh;
+    const batFloorPct = Math.max(BATTERY.minSocPct, backupReservePct);
+    const storUsable = batKwh * (1 - batFloorPct / 100) + carKwh;
     // Sustainable peak shave over a multi-hour evening/EV peak (power AND energy limited).
     const shaveKw = Math.min(storPower * 0.85, (storUsable * Math.sqrt(BATTERY.roundTrip)) / 5.0);
     return Math.max(minPeakKw, pvPeaks.avgPeakKw - shaveKw);
@@ -1256,7 +1413,7 @@ export function simulate(raw) {
 
   const makeOpts = (batKwh, carKwh) => {
     const peakTargetKw = resolvePeakTarget(batKwh, carKwh);
-    const hasCustom = !!(prices || peakTargetKw > 0 || carKwh > 0 || (batKwh > 0 && batteryMaxKw > 0) || curtailNeg || maxExportKw !== null);
+    const hasCustom = !!(prices || peakTargetKw > 0 || carKwh > 0 || (batKwh > 0 && (batteryMaxKw > 0 || backupReservePct > 0)) || curtailNeg || maxExportKw !== null || useOutageInCost);
     if (!hasCustom) return null;
     const excessKw = peakTargetKw > 0 ? Math.max(0, pvPeaks.avgPeakKw - peakTargetKw) : 0;
     return {
@@ -1270,6 +1427,8 @@ export function simulate(raw) {
       v2hPowerKw,
       v2hSchedule,
       batteryMaxKw,
+      backupReservePct: batKwh > 0 ? backupReservePct : 0,
+      outageMask: useOutageInCost ? outageMask : null,
       curtailNegative: curtailNeg,
       maxExportKw,
       flatNetExport,
@@ -1278,14 +1437,14 @@ export function simulate(raw) {
 
   const v2hOpts = v2hEnabled ? makeOpts(0, v2hKwh) : null;
   const pvV2h = v2hEnabled ? dispatch(load, sun, 0, prices, v2hOpts) : pvOnly;
-  const batOpts = makeOpts(input.battery_kwh, v2hKwh);
+  const batOpts = makeOpts(batteryKwh, v2hKwh);
   const taxRefund = batOpts && batOpts.gridExport && batOpts.taxRefundOnExport ? batOpts.energyTax : 0;
-  const pvBat = input.battery_kwh > 0
-    ? dispatch(load, sun, input.battery_kwh, prices, batOpts)
+  const pvBat = batteryKwh > 0
+    ? dispatch(load, sun, batteryKwh, prices, batOpts)
     : pvV2h;
 
   const pvV2hPeaks = v2hEnabled ? monthlyPeaks(pvV2h.importSeries, minPeakKw) : pvPeaks;
-  const pvBatPeaks = input.battery_kwh > 0 ? monthlyPeaks(pvBat.importSeries, minPeakKw) : pvV2hPeaks;
+  const pvBatPeaks = batteryKwh > 0 ? monthlyPeaks(pvBat.importSeries, minPeakKw) : pvV2hPeaks;
 
   const capCost = (pk) => (capRate > 0 ? pk.avgBilledKw * capRate : 0);
   const baseCapCost = capCost(basePeaks);
@@ -1293,11 +1452,13 @@ export function simulate(raw) {
   const v2hCapCost = capCost(pvV2hPeaks);
   const batCapCost = capCost(pvBatPeaks);
 
-  const energyCost = (r) => (prices ? costOfSeries(r, prices, taxRefund) : costOf(r.imported, r.exported, input));
+  const energyCost = (r) =>
+    (prices ? costOfSeries(r, prices, taxRefund) : costOf(r.imported, r.exported, input)) +
+    (useOutageInCost ? r.outageUnmet * generatorPrice : 0);
   const costBase = energyCost(base) + baseCapCost;
   const costPv = energyCost(pvOnly) + pvCapCost;
   const costPvV2h = v2hEnabled ? energyCost(pvV2h) + v2hCapCost : costPv;
-  const costPvBat = input.battery_kwh > 0 ? energyCost(pvBat) + batCapCost : costPvV2h;
+  const costPvBat = batteryKwh > 0 ? energyCost(pvBat) + batCapCost : costPvV2h;
 
   const { pvCapex, batCapex } = netCapex(input);
   const subPct = Math.max(0, Math.min(100, Number(input.subsidy_pct) || 0)) / 100;
@@ -1318,6 +1479,31 @@ export function simulate(raw) {
 
   const newCapex = pvCapex + batCapex + v2hCapex;
   const newSaving = input.pv_existing ? savingV2h + savingBat : savingTotal;
+
+  let outageLoadKwh = 0, outageUnmetKwh = 0;
+  if (outageMask) {
+    if (useOutageInCost) {
+      outageLoadKwh = pvBat.outageLoad;
+      outageUnmetKwh = pvBat.outageUnmet;
+    } else if (batteryKwh > 0 || v2hEnabled) {
+      const resOpts = { ...(batOpts || {}), backupReservePct: batteryKwh > 0 ? backupReservePct : 0, outageMask };
+      const outageRes = dispatch(load, sun, batteryKwh, prices, resOpts);
+      outageLoadKwh = outageRes.outageLoad;
+      outageUnmetKwh = outageRes.outageUnmet;
+    } else {
+      for (let i = 0; i < load.length; i++) if (outageMask[i]) outageLoadKwh += load[i];
+      outageUnmetKwh = outageLoadKwh;
+    }
+  }
+  const outageCoveredKwh = Math.max(0, outageLoadKwh - outageUnmetKwh);
+  const outageCoveredPct = outageHoursPerYear > 0
+    ? (outageLoadKwh > 0 ? Math.max(0, Math.min(100, (outageCoveredKwh / outageLoadKwh) * 100)) : 0)
+    : null;
+  const generatorSaving = useOutageInCost
+    ? Math.max(0, (pvOnly.outageUnmet - pvBat.outageUnmet) * generatorPrice)
+    : 0;
+  const reserveKwh = batteryKwh * (backupReservePct / 100);
+  const avgLoadKw = pvBat.consumed / (DAYS * 24);
 
   return {
     input,
@@ -1384,6 +1570,21 @@ export function simulate(raw) {
       capex: batCapex,
       paybackYears: savingBat > 0 ? batCapex / savingBat : null,
       paybackTotalYears: newSaving > 0 ? newCapex / newSaving : null,
+    },
+    backup: {
+      reservePct: backupReservePct,
+      reserveKwh,
+      essentialLoadKw,
+      reserveHoursEssential: essentialLoadKw > 0 ? (reserveKwh * eff) / essentialLoadKw : 0,
+      fullBatteryHoursEssential: essentialLoadKw > 0 ? (batteryKwh * eff) / essentialLoadKw : 0,
+      fullBatteryHoursAvgLoad: avgLoadKw > 0 ? (batteryKwh * eff) / avgLoadKw : 0,
+      reserveHoursAvgLoad: avgLoadKw > 0 ? (reserveKwh * eff) / avgLoadKw : 0,
+      outageHoursPerYear,
+      outageLoadKwh,
+      outageCoveredKwh,
+      outageUnmetKwh,
+      outageCoveredPct,
+      generatorSaving,
     },
     series: { load, sun, pvBat, prices },
   };
@@ -1474,10 +1675,11 @@ export function monthly(result) {
     let direct = 0, battery = 0, imported = 0, exported = 0, consumed = 0, produced = 0;
     const from = d0 * STEPS_PER_DAY, to = (d0 + days[m]) * STEPS_PER_DAY;
     for (let i = from; i < to; i++) {
-      const used = Math.min(load[i], sun[i]);
+      const unmet = pvBat.outageUnmetSeries ? pvBat.outageUnmetSeries[i] : 0;
+      const used = unmet > 0 && unmet >= load[i] - 1e-12 ? 0 : Math.min(load[i], sun[i]);
       direct += used; consumed += load[i]; produced += sun[i];
       imported += pvBat.importSeries[i]; exported += pvBat.exportSeries[i];
-      battery += Math.max(0, load[i] - used - pvBat.importSeries[i]);
+      battery += Math.max(0, load[i] - used - pvBat.importSeries[i] - unmet);
     }
     out.push({ month: m, direct, battery, imported, exported, consumed, produced });
     d0 += days[m];

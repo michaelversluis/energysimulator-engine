@@ -49,7 +49,7 @@ import { parseCsv, toYear } from "./sim/meter.js";
 ```
 
 Hourly prices: pass `tariff: "dynamic"` and `spot_prices`, the `hourly` list from `data/prices/<country>.json` (20 countries included: AT, AU, BE, CH, CZ, DE, DK, FI, FR, GR, HU, IT, LU, NL, NO, PL, PT, SE, SI, US), shifted to match your `import_price` and `export_price` averages while keeping the real hourly pattern.
-Multi-window Time-of-Use (TOU) tariffs: pass `tariff: "tou"` and `tou_schedule` — either a built-in preset key from `TOU_PRESETS` (`"uk_octopus_flux"`, `"uk_octopus_go"`, `"es_20td"`, `"us_ca_nem3"`, `"pt_trihoraria"`) or a custom array of `{ from, to, import, export?, days?: "all" | "weekday" | "weekend" }` windows. Supports asymmetric peak export prices, weekday/weekend rules, smart EV/boiler/heat-pump shifting, and optional `battery_grid_export`.
+Multi-window Time-of-Use (TOU) tariffs: pass `tariff: "tou"` and `tou_schedule` — either a built-in preset key from `TOU_PRESETS` (`"uk_octopus_flux"`, `"uk_octopus_go"`, `"es_20td"`, `"us_ca_nem3"`, `"pt_trihoraria"`, `"it_f123"`, `"fr_hchp"`) or a custom array of `{ from, to, import, export?, days?: "all" | "weekday" | "weekend" }` windows. Supports asymmetric peak export prices, weekday/weekend rules, smart EV/boiler/heat-pump shifting, and optional `battery_grid_export`.
 For southern-hemisphere countries (Australia, New Zealand, South Africa, Brazil), pass `hemisphere: "south"`.
 
 Solar, tariffs & trading options:
@@ -58,7 +58,9 @@ Solar, tariffs & trading options:
 - `local_solar`, `local_temp`: optional real local hourly solar irradiance (8,760 values, e.g. NASA POWER) and outdoor temperatures (365 daily or 8,760 hourly °C) for exact city-level sunshine, heat-pump COP and AC cooling
 - `solar_weather`: `true` (default, deterministic multi-day cloudiness) | `false` (smooth clear-sky)
 - `dst`: `true` (default, shifts summer solar noon +1 h for Daylight Saving Time) | `false`
-- `CURRENCIES`: 26 world currencies with automatic spread-margin and upgrade-cost scaling for high-unit currencies (JPY, HUF, PLN, SEK, NOK, INR, ...)
+- `CURRENCIES`: 28 world currencies (including `KES` and `NGN`) with automatic spread-margin and upgrade-cost scaling for high-unit currencies (JPY, HUF, PLN, SEK, NOK, INR, KES, NGN, ...)
+- `battery_max_kw`, `curtail_negative`, `max_export_kw`: battery inverter charge/discharge power cap (up to 100 kW, e.g. `0.8` kW for plug-in batteries), negative-price solar curtailment, and fixed grid export caps (`0` = zero-export)
+- `backup_reserve_pct`, `grid_outage_hours_per_day`, `generator_price_per_kwh`, `essential_load_kw` + `buildOutageMask()` + `result.backup`: honest backup reserve (untouched during normal grid operation, unlocked down to 0% during blackouts and recharged when grid returns), deterministic evening-weighted grid outage simulation with hybrid EPS islanding vs anti-islanding PV shutdown, backup survival hours, and avoided diesel/petrol generator fuel savings
 - `feed_in_fee`: per-kWh export fee deducted on every exported kWh (e.g. Dutch *terugleverkosten*, works on all tariffs including annual net metering)
 - `capacity_tariff_per_kw_year`, `capacity_min_kw`, `peak_shaving_kw` + `monthlyPeaks()`: monthly 15-minute peak-demand billing (e.g. Belgian Flanders Fluvius *capaciteitstarief*, Sweden, Norway) with battery/V2H peak shaving and peak-safe dynamic grid charging
 - `v2h_enabled`, `v2h_kwh`, `v2h_power_kw`, `v2h_schedule` (`"workdays"` | `"parttime"` | `"home"`), `v2h_cost`: bidirectional Vehicle-to-Home EV storage modelled alongside or instead of a stationary home battery

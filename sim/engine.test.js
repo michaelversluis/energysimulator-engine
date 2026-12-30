@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { simulate, buildYear, dispatch, sweepBattery, dayView, monthlyPeaks, isV2hPluggedIn, resolveLocalTemp, dailyOutdoorTemp, heatPumpCop, dailySolarCloud, isDstDay, solarShape, tiltSeasonFactor, compareOptions, projectLifetime, CURRENCIES, TOU_PRESETS, DAYS, STEPS_PER_DAY } from "./engine.js";
+import { simulate, buildYear, dispatch, sweepBattery, dayView, monthlyPeaks, buildOutageMask, isV2hPluggedIn, resolveLocalTemp, dailyOutdoorTemp, heatPumpCop, dailySolarCloud, isDstDay, solarShape, tiltSeasonFactor, compareOptions, projectLifetime, BATTERY, CURRENCIES, TOU_PRESETS, DAYS, STEPS_PER_DAY } from "./engine.js";
 
 const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg}: ${a} vs ${b}`);
 
@@ -752,4 +752,195 @@ test("curtail_negative and max_export_kw clip unwanted export while letting batt
   near(zeroExp.pv.exported, 0, 1e-9, "zero-export PV exports 0 kWh");
   near(zeroExp.battery.exported, 0, 1e-9, "zero-export battery exports 0 kWh");
   assert.ok(zeroExp.pv.curtailed > 1000, "zero-export records curtailed surplus");
+});
+
+test("battery_max_kw supports up to 100 kW and clamps above 100 kW", () => {
+  const n = DAYS * STEPS_PER_DAY;
+  const bigLoad = new Float64Array(n);
+  const bigSun = new Float64Array(n);
+  bigSun[48] = 30; // 120 kW for 15 min
+  bigLoad[80] = 30; // 120 kW for 15 min
+  const r50 = dispatch(bigLoad, bigSun, 200, null, { batteryMaxKw: 50 });
+  const r80 = dispatch(bigLoad, bigSun, 200, null, { batteryMaxKw: 80 });
+  const r150 = dispatch(bigLoad, bigSun, 200, null, { batteryMaxKw: 150 });
+  near(r50.charged, 12.5, 1e-9, "50 kW charges 12.5 kWh in 15 min");
+  near(r80.charged, 20, 1e-9, "80 kW charges 20 kWh in 15 min (not capped at 50)");
+  near(r150.charged, 25, 1e-9, "150 kW clamps at 100 kW = 25 kWh in 15 min");
+  near(r80.discharged, 20 * BATTERY.roundTrip, 1e-9, "80 kW discharges stored solar at 80 kW");
+});
+
+test("backup_reserve_pct keeps reserve untouched on grid-connected days and lowers daily saving monotonically", () => {
+  const cfg = { consumption_kwh: 4000, pv_kwp: 5, yield_kwh_per_kwp: 1000, battery_kwh: 10, import_price: 0.30, export_price: 0.08 };
+  const pcts = [0, 20, 40, 60, 80];
+  const results = pcts.map((pct) => simulate({ ...cfg, backup_reserve_pct: pct }));
+
+  for (let idx = 0; idx < pcts.length; idx++) {
+    const pct = pcts[idx];
+    const r = results[idx];
+    const minSoc = Math.min(...r.series.pvBat.socSeries);
+    assert.ok(minSoc >= pct / 100 - 1e-5, `reserve ${pct}% never breached on grid-connected days (minSoc=${minSoc})`);
+    near(r.battery.gridCharged, 0, 1e-9, `flat tariff reserve ${pct}% does not grid-charge without outages`);
+    assert.equal(r.backup.reservePct, pct);
+    near(r.backup.reserveKwh, 10 * (pct / 100), 1e-9, `reserveKwh for ${pct}%`);
+    assert.equal(r.backup.outageCoveredPct, null, "no outages -> outageCoveredPct is null");
+    assert.equal(r.backup.generatorSaving, 0);
+  }
+  for (let idx = 1; idx < results.length; idx++) {
+    assert.ok(
+      results[idx].battery.saving < results[idx - 1].battery.saving,
+      `higher reserve (${pcts[idx]}%) lowers daily cycling saving vs ${pcts[idx - 1]}% (${results[idx].battery.saving.toFixed(2)} vs ${results[idx - 1].battery.saving.toFixed(2)})`,
+    );
+  }
+  assert.ok(results[results.length - 1].battery.saving > 0, "80% reserve still allows 20% daily cycling");
+  // Out-of-range clamping (0..80)
+  const clampedHigh = simulate({ ...cfg, backup_reserve_pct: 95 });
+  assert.equal(clampedHigh.backup.reservePct, 80);
+  near(clampedHigh.battery.saving, results[results.length - 1].battery.saving, 1e-9, "95% clamps to 80%");
+});
+
+test("backup survival hours and buildOutageMask match exact deterministic math", () => {
+  const m0 = buildOutageMask(0);
+  const m4 = buildOutageMask(4);
+  const m4b = buildOutageMask(4);
+  const m18 = buildOutageMask(24); // clamps to 18 h/day
+  assert.equal(m0.length, DAYS * STEPS_PER_DAY);
+  assert.equal(m0.reduce((a, b) => a + b, 0), 0);
+  assert.equal(m4.reduce((a, b) => a + b, 0), 16 * DAYS, "4 h/day = exact 16 steps × 365 days");
+  assert.deepEqual(m4, m4b, "buildOutageMask is deterministic");
+  assert.equal(m18.reduce((a, b) => a + b, 0), 72 * DAYS, "24 h/day clamps to 18 h/day = 72 steps/day");
+
+  const r = simulate({
+    consumption_kwh: 4380, // exact 0.5 kW average load (4380 / 8760)
+    pv_kwp: 5,
+    battery_kwh: 10,
+    backup_reserve_pct: 30,
+    essential_load_kw: 0.4,
+  });
+  const eff = Math.sqrt(BATTERY.roundTrip);
+  near(r.backup.reserveKwh, 3.0, 1e-9, "30% of 10 kWh = 3 kWh");
+  near(r.backup.reserveHoursEssential, (3.0 * eff) / 0.4, 1e-9, "reserveHoursEssential exact math");
+  near(r.backup.fullBatteryHoursEssential, (10 * eff) / 0.4, 1e-9, "fullBatteryHoursEssential exact math");
+  near(r.backup.fullBatteryHoursAvgLoad, (10 * eff) / 0.5, 1e-6, "fullBatteryHoursAvgLoad exact math");
+  near(r.backup.reserveHoursAvgLoad, (3.0 * eff) / 0.5, 1e-6, "reserveHoursAvgLoad exact math");
+
+  // Zero essential load or zero battery returns 0 survival hours (never Infinity/NaN)
+  const rZero = simulate({ consumption_kwh: 3500, pv_kwp: 4, battery_kwh: 10, essential_load_kw: 0 });
+  assert.equal(rZero.backup.reserveHoursEssential, 0);
+  assert.equal(rZero.backup.fullBatteryHoursEssential, 0);
+});
+
+test("grid outages with generator_price_per_kwh === 0 never artificially lower electricity bills", () => {
+  const cfg = {
+    consumption_kwh: 5000, pv_kwp: 5, yield_kwh_per_kwp: 1400, battery_kwh: 10,
+    import_price: 0.30, export_price: 0.08, backup_reserve_pct: 30,
+  };
+  const noOutage = simulate({ ...cfg, grid_outage_hours_per_day: 0, generator_price_per_kwh: 0 });
+  const outageNoGen = simulate({ ...cfg, grid_outage_hours_per_day: 6, generator_price_per_kwh: 0 });
+
+  // Financial safety invariant: bills and savings are identical when generator_price_per_kwh === 0
+  near(outageNoGen.base.cost, noOutage.base.cost, 1e-9, "base cost unchanged without generator");
+  near(outageNoGen.pv.cost, noOutage.pv.cost, 1e-9, "pv cost unchanged without generator");
+  near(outageNoGen.battery.cost, noOutage.battery.cost, 1e-9, "battery cost unchanged without generator");
+  near(outageNoGen.battery.saving, noOutage.battery.saving, 1e-9, "battery saving unchanged without generator");
+
+  // Resilience metrics are still honestly computed
+  near(outageNoGen.backup.outageHoursPerYear, 6 * 365, 1e-9, "exact annual outage hours");
+  assert.ok(outageNoGen.backup.outageLoadKwh > 1000, "tracks load during outage hours");
+  assert.ok(outageNoGen.backup.outageCoveredPct > 70 && outageNoGen.backup.outageCoveredPct <= 100, `outageCoveredPct=${outageNoGen.backup.outageCoveredPct}`);
+  near(outageNoGen.backup.outageCoveredKwh + outageNoGen.backup.outageUnmetKwh, outageNoGen.backup.outageLoadKwh, 1e-6, "covered + unmet = total outage load");
+  assert.equal(outageNoGen.backup.generatorSaving, 0);
+
+  // With 0 kWh battery, grid-tied PV shuts down during blackouts -> 0% outage coverage
+  const pvOnlyOut = simulate({ ...cfg, battery_kwh: 0, grid_outage_hours_per_day: 4, generator_price_per_kwh: 0 });
+  assert.equal(pvOnlyOut.backup.outageCoveredKwh, 0);
+  assert.equal(pvOnlyOut.backup.outageCoveredPct, 0);
+  near(pvOnlyOut.backup.outageUnmetKwh, pvOnlyOut.backup.outageLoadKwh, 1e-6, "no battery -> all outage load unmet");
+});
+
+test("grid outages with generator_price_per_kwh > 0 unlock reserve, block grid export, preserve balance, and cut payback (ZA/NG/KE)", async () => {
+  // Verify KES and NGN currencies are present
+  const codes = new Set(CURRENCIES.map((c) => c.code));
+  assert.ok(codes.has("KES") && codes.has("NGN"), "CURRENCIES includes KES and NGN");
+  assert.equal(CURRENCIES.find((c) => c.code === "KES").symbol, "KSh");
+  assert.equal(CURRENCIES.find((c) => c.code === "NGN").symbol, "₦");
+
+  // 1. South Africa Stage 3-4 load-shedding (4 h/day, ZAR, diesel R10/kWh)
+  const zaCfg = {
+    consumption_kwh: 6000, pv_kwp: 5, yield_kwh_per_kwp: 1650, battery_kwh: 10,
+    hemisphere: "south", currency: "R", import_price: 3.5, export_price: 0,
+    pv_cost_per_kwp: 15000, battery_cost_per_kwh: 6000, backup_reserve_pct: 30,
+  };
+  const zaNoOut = simulate({ ...zaCfg, grid_outage_hours_per_day: 0, generator_price_per_kwh: 0 });
+  const zaGen = simulate({ ...zaCfg, grid_outage_hours_per_day: 4, generator_price_per_kwh: 10 });
+  assert.ok(zaGen.backup.outageCoveredPct > 85, `ZA 10 kWh covers >85% of 4h outages (${zaGen.backup.outageCoveredPct.toFixed(1)}%)`);
+  assert.ok(zaGen.backup.generatorSaving > 10000, `ZA avoids >R10,000/yr diesel (got R${zaGen.backup.generatorSaving.toFixed(0)})`);
+  assert.ok(zaGen.battery.saving > zaNoOut.battery.saving * 2, "diesel savings more than double annual battery saving");
+  assert.ok(zaGen.battery.paybackYears < zaNoOut.battery.paybackYears * 0.5, "diesel savings cut payback by >50%");
+
+  // Higher backup reserve increases outage coverage when solar alone is insufficient
+  const lowRes = simulate({ consumption_kwh: 6000, pv_kwp: 3, battery_kwh: 10, backup_reserve_pct: 0, grid_outage_hours_per_day: 4, generator_price_per_kwh: 0.60 });
+  const highRes = simulate({ consumption_kwh: 6000, pv_kwp: 3, battery_kwh: 10, backup_reserve_pct: 50, grid_outage_hours_per_day: 4, generator_price_per_kwh: 0.60 });
+  assert.ok(highRes.backup.outageCoveredPct > lowRes.backup.outageCoveredPct + 25, "50% backup reserve boosts outage coverage dramatically vs 0%");
+  // Verify backup reserve was genuinely unlocked below 50% during blackouts and restored when grid returned
+  const minSocHigh = Math.min(...highRes.series.pvBat.socSeries);
+  assert.ok(minSocHigh < 0.25, `reserve unlocked below 50% during blackouts (minSoc=${minSocHigh.toFixed(3)})`);
+  assert.ok(highRes.battery.gridCharged > 100, "recharges backup reserve from grid after heavy blackouts");
+
+  // 2. Nigeria (10 h/day blackout, NGN, petrol ₦800/kWh) — checks energy conservation, monthly(), and blocked export
+  const ng = simulate({
+    consumption_kwh: 5000, pv_kwp: 6, yield_kwh_per_kwp: 1600, battery_kwh: 15,
+    currency: "₦", import_price: 225, export_price: 50,
+    pv_cost_per_kwp: 900000, battery_cost_per_kwh: 450000,
+    backup_reserve_pct: 40, grid_outage_hours_per_day: 10, generator_price_per_kwh: 800,
+  });
+  const mask10 = buildOutageMask(10);
+  const b = ng.series.pvBat;
+  for (let i = 0; i < mask10.length; i++) {
+    if (mask10[i]) {
+      assert.equal(b.importSeries[i], 0, `no grid import on outage step ${i}`);
+      assert.equal(b.exportSeries[i], 0, `no grid export on outage step ${i}`);
+    }
+  }
+  assert.ok(ng.battery.curtailed > 500, "excess solar during daytime blackouts is curtailed, never exported");
+  near(b.consumed, b.direct + b.discharged + b.imported - b.gridCharged + b.outageUnmet, 0.05, "Nigeria load energy balance");
+  near(b.produced, b.direct + (b.charged - b.gridCharged) + b.exported + b.curtailed, 0.05, "Nigeria solar energy balance");
+  assert.ok(ng.battery.paybackYears < 4, `Nigeria 15 kWh battery pays back <4 yr (got ${ng.battery.paybackYears.toFixed(2)})`);
+
+  // monthly() stays consistent with outageUnmet (does not credit generator load to battery)
+  const { monthly } = await import("./engine.js");
+  const mRows = monthly(ng);
+  const mSum = mRows.reduce((s, row) => s + row.direct + row.battery + row.imported, 0) + b.outageUnmet - b.gridCharged;
+  near(mSum, b.consumed, 0.5, "monthly() load balance holds under blackouts");
+
+  // 3. Kenya (3 h/day outage, KES, diesel KSh 65/kWh) + dynamic/grid-export blocked during blackouts
+  const ke = simulate({
+    consumption_kwh: 4000, pv_kwp: 4, yield_kwh_per_kwp: 1600, battery_kwh: 10,
+    currency: "KSh", import_price: 32, export_price: 0,
+    pv_cost_per_kwp: 110000, battery_cost_per_kwh: 55000,
+    backup_reserve_pct: 30, grid_outage_hours_per_day: 3, generator_price_per_kwh: 65,
+  });
+  assert.ok(ke.backup.outageCoveredPct > 95, `Kenya 10 kWh covers >95% of 3h outages (${ke.backup.outageCoveredPct.toFixed(1)}%)`);
+  assert.ok(ke.backup.generatorSaving > 40000, "Kenya avoids >KSh 40,000/yr diesel");
+  // High-unit currency margin auto-scaling works for KES/NGN (tiny 1 KSh spread does not trigger grid-charge)
+  const tinyKesSpread = simulate({
+    consumption_kwh: 3500, pv_kwp: 0, battery_kwh: 10, tariff: "daynight",
+    import_price: 32, night_price: 31, export_price: 0, currency: "KSh", battery_cost_per_kwh: 55000,
+  });
+  assert.equal(tinyKesSpread.battery.gridCharged, 0, "KES high-unit margin suppresses pointless grid-charging on tiny spread");
+
+  // Dynamic + battery_grid_export also strictly blocks grid import/export during outages
+  const spot = new Float64Array(DAYS * 24);
+  for (let h = 0; h < DAYS * 24; h++) spot[h] = (h % 24 >= 17 && h % 24 <= 21) ? 0.40 : (h % 24 >= 1 && h % 24 <= 5) ? 0.03 : 0.12;
+  const mask6 = buildOutageMask(6);
+  const dynOut = simulate({
+    consumption_kwh: 4000, pv_kwp: 6, battery_kwh: 10, tariff: "dynamic", spot_prices: spot,
+    import_price: 0.28, export_price: 0.10, battery_grid_export: true, tax_refund_on_export: true,
+    backup_reserve_pct: 30, grid_outage_hours_per_day: 6, generator_price_per_kwh: 0.60,
+  });
+  for (let i = 0; i < mask6.length; i++) {
+    if (mask6[i]) {
+      assert.equal(dynOut.series.pvBat.importSeries[i], 0, `dynamic outage step ${i} has 0 import`);
+      assert.equal(dynOut.series.pvBat.exportSeries[i], 0, `dynamic outage step ${i} has 0 export`);
+    }
+  }
 });

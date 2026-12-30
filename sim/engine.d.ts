@@ -77,6 +77,10 @@ export interface SimulationInput {
   battery_max_kw?: number;
   curtail_negative?: boolean;
   max_export_kw?: number | null;
+  backup_reserve_pct?: number;
+  grid_outage_hours_per_day?: number;
+  generator_price_per_kwh?: number;
+  essential_load_kw?: number;
   import_price?: number;
   export_price?: number;
   feed_in_fee?: number;
@@ -147,6 +151,10 @@ export interface ResolvedSimulationInput {
   battery_max_kw: number;
   curtail_negative: boolean;
   max_export_kw: number | null;
+  backup_reserve_pct: number;
+  grid_outage_hours_per_day: number;
+  generator_price_per_kwh: number;
+  essential_load_kw: number;
   import_price: number;
   export_price: number;
   feed_in_fee: number;
@@ -243,6 +251,8 @@ export interface DispatchResult {
   exported: number;
   imported: number;
   curtailed: number;
+  outageLoad: number;
+  outageUnmet: number;
   gridCharged: number;
   gridExported: number;
   gridToGridExport: number;
@@ -255,6 +265,23 @@ export interface DispatchResult {
   importSeries: Float64Array;
   exportSeries: Float64Array;
   socSeries: Float32Array;
+  outageUnmetSeries: Float64Array | null;
+}
+
+export interface BackupSummary {
+  reservePct: number;
+  reserveKwh: number;
+  essentialLoadKw: number;
+  reserveHoursEssential: number;
+  fullBatteryHoursEssential: number;
+  fullBatteryHoursAvgLoad: number;
+  reserveHoursAvgLoad: number;
+  outageHoursPerYear: number;
+  outageLoadKwh: number;
+  outageCoveredKwh: number;
+  outageUnmetKwh: number;
+  outageCoveredPct: number | null;
+  generatorSaving: number;
 }
 
 export interface SimulationResult {
@@ -323,6 +350,7 @@ export interface SimulationResult {
     paybackYears: number | null;
     paybackTotalYears: number | null;
   };
+  backup: BackupSummary;
   series: {
     load: Float64Array;
     sun: Float64Array;
@@ -379,6 +407,8 @@ export interface DispatchOptions {
   v2hPowerKw?: number;
   v2hSchedule?: V2hSchedule;
   batteryMaxKw?: number;
+  backupReservePct?: number;
+  outageMask?: ArrayLike<number> | null;
   curtailNegative?: boolean;
   maxExportKw?: number | null;
   flatNetExport?: number | null;
@@ -416,6 +446,7 @@ export interface ComparisonOption {
 export function stepPrices(input: SimulationInput): StepPrices | null;
 export function isV2hPluggedIn(day: number, hour: number, schedule?: V2hSchedule): boolean;
 export function monthlyPeaks(importSeries: ArrayLike<number>, minKw?: number): MonthlyPeaks;
+export function buildOutageMask(hoursPerDay: number): Uint8Array;
 export function dailyOutdoorTemp(day: number, hemisphere?: Hemisphere): number;
 export function resolveLocalTemp(localTemp: ArrayLike<number> | null | undefined): Float64Array | null;
 export function heatPumpCop(tempC: number): number;
