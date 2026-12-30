@@ -4,7 +4,7 @@ Is a home battery worth it? This engine answers that with a full year of 15-minu
 your use, your roof, your prices. It is the engine behind [energysimulator.eu](https://energysimulator.eu).
 
 - Plain JavaScript modules. No dependencies, no network calls, works in browsers and in Node.
-- Works with a yearly total or with a smart-meter export (generic CSV, HomeWizard/P1, Fluvius BE, NEM12 AU, Green Button XML US/CA, Octopus UK/EU), plus optional heat pump, EV, V2H, electric boiler, AC or other extra loads.
+- Works with a yearly total or with a smart-meter export (generic CSV, HomeWizard/P1, Fluvius BE, e-distribuzione IT / wide daily matrix, NEM12 AU, Green Button XML US/CA, Octopus UK/EU), plus optional heat pump, EV, V2H, electric boiler, AC or other extra loads.
 - One price, day/night, multi-window Time-of-Use (TOU) or real 2025 hourly wholesale prices across 20 countries.
 - Says "no" when a battery does not earn itself back.
 
@@ -49,7 +49,7 @@ import { parseCsv, toYear } from "./sim/meter.js";
 ```
 
 Hourly prices: pass `tariff: "dynamic"` and `spot_prices`, the `hourly` list from `data/prices/<country>.json` (20 countries included: AT, AU, BE, CH, CZ, DE, DK, FI, FR, GR, HU, IT, LU, NL, NO, PL, PT, SE, SI, US), shifted to match your `import_price` and `export_price` averages while keeping the real hourly pattern.
-Multi-window Time-of-Use (TOU) tariffs: pass `tariff: "tou"` and `tou_schedule` — either a built-in preset key from `TOU_PRESETS` (`"uk_octopus_flux"`, `"uk_octopus_go"`, `"es_20td"`, `"us_ca_nem3"`, `"pt_trihoraria"`, `"pt_trihoraria_2027"`, `"it_f123"`, `"fr_hchp"`) or a custom array of `{ from, to, import, export?, days?: "all" | "weekday" | "weekend", season?: "all" | "winter" | "summer" }` windows. Window edges go down to a quarter-hour (`17.5` = 17:30), and `season: "summer"` means the Daylight Saving Time days. Supports asymmetric peak export prices, weekday/weekend rules, smart EV/boiler/heat-pump shifting, and optional `battery_grid_export`.
+Multi-window Time-of-Use (TOU) tariffs: pass `tariff: "tou"` and `tou_schedule` — either a built-in preset key from `TOU_PRESETS` (`"uk_octopus_flux"`, `"uk_octopus_go"`, `"es_20td"`, `"us_ca_nem3"`, `"pt_trihoraria"`, `"pt_trihoraria_2027"`, `"it_f123"`, `"fr_hchp"`) or a custom array of `{ from, to, import, export?, days?: "all" | "weekday" | "weekend" | "saturday" | "sunday", season?: "all" | "winter" | "summer" }` windows. Window edges go down to a quarter-hour (`17.5` = 17:30), `season: "summer"` means the Daylight Saving Time days, and separate `"saturday"` / `"sunday"` rules model tariffs like Italian ARERA F1/F2/F3 (Saturday 07–23 F2, Sunday all-day F3). Supports asymmetric peak export prices, smart EV/boiler/heat-pump shifting, and optional `battery_grid_export`.
 For southern-hemisphere countries (Australia, New Zealand, South Africa, Brazil), pass `hemisphere: "south"`.
 
 Solar, tariffs & trading options:
@@ -62,10 +62,10 @@ Solar, tariffs & trading options:
 - `battery_max_kw`, `curtail_negative`, `max_export_kw`: battery inverter charge/discharge power cap (up to 100 kW, e.g. `0.8` kW for plug-in batteries), negative-price solar curtailment, and fixed grid export caps (`0` = zero-export)
 - `backup_reserve_pct`, `grid_outage_hours_per_day`, `generator_price_per_kwh`, `essential_load_kw` + `buildOutageMask()` + `result.backup`: honest backup reserve (untouched during normal grid operation, unlocked down to 0% during blackouts and recharged when grid returns), deterministic evening-weighted grid outage simulation with hybrid EPS islanding vs anti-islanding PV shutdown, backup survival hours, and avoided diesel/petrol generator fuel savings
 - `feed_in_fee`: per-kWh export fee deducted on every exported kWh (e.g. Dutch *terugleverkosten*, works on all tariffs including annual net metering)
-- `capacity_tariff_per_kw_year`, `capacity_min_kw`, `peak_shaving_kw` + `monthlyPeaks()`: monthly 15-minute peak-demand billing (e.g. Belgian Flanders Fluvius *capaciteitstarief*, Sweden, Norway) with battery/V2H peak shaving and peak-safe dynamic grid charging
+- `capacity_tariff_per_kw_year`, `capacity_min_kw`, `peak_shaving_kw`, `grid_power_limit_kw` + `monthlyPeaks()` + `result.gridLimit`: monthly 15-minute peak-demand billing (e.g. Belgian Flanders Fluvius *capaciteitstarief*, Sweden, Norway) and contracted meter import limits (e.g. 3 / 4.5 / 6 kW Italian *potenza contrattuale* or Spanish *potencia contratada*) with automatic battery/V2H peak shaving, exceedance step/hour tracking, and peak-safe dynamic grid charging
 - `v2h_enabled`, `v2h_kwh`, `v2h_power_kw`, `v2h_schedule` (`"workdays"` | `"parttime"` | `"home"`), `v2h_cost`: bidirectional Vehicle-to-Home EV storage modelled alongside or instead of a stationary home battery
 - `battery_grid_export`, `energy_tax`, `tax_refund_on_export`: opt-in dynamic peak export from the battery, modelling double energy tax on grid-to-grid cycles (`tax_refund_on_export: false`) vs certified tax refund (`tax_refund_on_export: true`)
-- `subsidy_pct`, `subsidy_amount`, `price_inflation_pct`, `interest_pct`, `pv_degradation_pct`, `battery_degradation_pct`, `annual_maintenance`, `inverter_replacement_cost`, `inverter_replacement_year` + `projectLifetime(input)`: multi-year cumulative cashflow projection and real discounted payback
+- `subsidy_pct`, `subsidy_amount`, `subsidy_spread_years`, `price_inflation_pct`, `interest_pct`, `pv_degradation_pct`, `battery_degradation_pct`, `annual_maintenance`, `inverter_replacement_cost`, `inverter_replacement_year` + `projectLifetime(input)`: multi-year cumulative cashflow projection, upfront subsidies or multi-year annual tax-credit deductions (e.g. 10-year Italian *detrazione fiscale*), and real discounted payback
 - `compareOptions(input)`: compares concrete home upgrades (smart EV charging, solar boiler diverter, smart heat-pump schedule, V2H bidirectional charger, solar panels, best battery) ranked by payback on your own inputs
 
 Extra appliances (each defaults to `0` and is added on top of `consumption_kwh` or `measured` with realistic weather, power and surplus physics):

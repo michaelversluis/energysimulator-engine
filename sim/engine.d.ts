@@ -14,7 +14,7 @@ export interface TouWindow {
   to: number;
   import: number;
   export?: number;
-  days?: "all" | "weekday" | "weekend";
+  days?: "all" | "weekday" | "weekend" | "saturday" | "sunday";
   /** "summer" = Daylight Saving Time days, "winter" = the rest. Default "all". */
   season?: "all" | "winter" | "summer";
 }
@@ -91,6 +91,7 @@ export interface SimulationInput {
   capacity_tariff_per_kw_year?: number;
   capacity_min_kw?: number;
   peak_shaving_kw?: number;
+  grid_power_limit_kw?: number;
   net_metering?: NetMeteringMode;
   tariff?: TariffMode;
   night_price?: number;
@@ -106,6 +107,7 @@ export interface SimulationInput {
   battery_cost_per_kwh?: number;
   subsidy_pct?: number;
   subsidy_amount?: number;
+  subsidy_spread_years?: number;
   price_inflation_pct?: number;
   interest_pct?: number;
   pv_degradation_pct?: number;
@@ -165,6 +167,7 @@ export interface ResolvedSimulationInput {
   capacity_tariff_per_kw_year: number;
   capacity_min_kw: number;
   peak_shaving_kw: number;
+  grid_power_limit_kw: number;
   net_metering: NetMeteringMode;
   tariff: TariffMode;
   night_price: number;
@@ -180,6 +183,7 @@ export interface ResolvedSimulationInput {
   battery_cost_per_kwh: number;
   subsidy_pct: number;
   subsidy_amount: number;
+  subsidy_spread_years: number;
   price_inflation_pct: number;
   interest_pct: number;
   pv_degradation_pct: number;
@@ -288,6 +292,16 @@ export interface BackupSummary {
   generatorSaving: number;
 }
 
+export interface GridLimitSummary {
+  limitKw: number;
+  pvExceedSteps: number;
+  pvExceedHours: number;
+  batExceedSteps: number;
+  batExceedHours: number;
+  pvMaxPeakKw: number;
+  batMaxPeakKw: number;
+}
+
 export interface SimulationResult {
   input: ResolvedSimulationInput;
   measuredSolar: boolean;
@@ -355,6 +369,7 @@ export interface SimulationResult {
     paybackTotalYears: number | null;
   };
   backup: BackupSummary;
+  gridLimit: GridLimitSummary;
   series: {
     load: Float64Array;
     sun: Float64Array;
@@ -423,10 +438,14 @@ export interface LifetimeStream {
   cumulative: number[];
   netValue: number;
   paybackYears: number | null;
+  taxCreditTotal: number;
+  annualTaxCredit: number;
+  spreadYears: number;
 }
 
 export interface LifetimeProjection {
   years: number;
+  spreadYears: number;
   annualMaintenance: number;
   inverterReplacementCost: number;
   inverterReplacementYear: number;
@@ -468,7 +487,7 @@ export function dispatch(
 export function simulate(raw?: SimulationInput): SimulationResult;
 export function dayView(result: SimulationResult, day: number): DayView;
 export function sweepBattery(raw?: SimulationInput, sizes?: number[]): SweepRow[];
-export function lifetimeValue(saving: number, capex: number, years?: number): number;
+export function lifetimeValue(saving: number, capex: number, years?: number, annualTaxCredit?: number, spreadYears?: number): number;
 export function batteryVerdict(raw?: SimulationInput, rows?: SweepRow[]): BatteryVerdict | null;
 export function monthly(result: SimulationResult): MonthlyRow[];
 export function compareOptions(raw?: SimulationInput, precomputed?: { result?: SimulationResult | null; verdict?: BatteryVerdict | null }): ComparisonOption[];

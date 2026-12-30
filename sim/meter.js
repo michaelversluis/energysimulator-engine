@@ -1,7 +1,8 @@
 // Smart-meter file parser: turns a CSV or Green Button XML export (15-min,
 // 30-min or hourly readings; energy or power; interval or cumulative meter
-// readings; HomeWizard/P1, Fluvius BE, NEM12 AU, Green Button XML US/CA,
-// Octopus UK/EU) into a full-year load array of 35,040 quarter-hour kWh values.
+// readings; HomeWizard/P1, Fluvius BE, e-distribuzione IT / wide daily matrix,
+// NEM12 AU, Green Button XML US/CA, Octopus UK/EU) into a full-year load array
+// of 35,040 quarter-hour kWh values.
 // Pure functions, runs in the browser; the file never leaves the device.
 import { STEPS_PER_DAY, DAYS } from "./engine.js";
 
@@ -76,7 +77,7 @@ function splitCsvLine(line, d) {
 }
 
 function detectDelimiter(lines) {
-  const cands = [",", ";", "\t", "|"];
+  const cands = [";", ",", "\t", "|"];
   let best = ",", bestScore = -1;
   for (const d of cands) {
     const counts = lines.slice(0, 20).map((l) => splitCsvLine(l, d).length);
@@ -307,9 +308,242 @@ function parseFluvius(header, body, num) {
   };
 }
 
+function findWideSlots(hdr) {
+  if (!hdr || hdr.length < 25) return null;
+  const cleanUnit = (s) => s.trim().replace(/^"|"$/g, "").replace(/\s*[\(\[]?(?:k?wh|mwh|k?w)[\)\]]?$/i, "").trim();
+  const timeRangeRe = /^\d{1,2}[:.]\d{2}(?::\d{2})?\s*[-–—/_]\s*\d{1,2}[:.]\d{2}(?::\d{2})?(?:\s*\(\d+\)|\*)?$/;
+  const clockRe = /^(?:[01]?\d|2[0-4])[:.]\d{2}(?::\d{2})?(?:\s*\(\d+\)|\*)?$/;
+  const timeRangeCols = [];
+  const clockCols = [];
+  for (let i = 0; i < hdr.length; i++) {
+    const c = cleanUnit(hdr[i] || "");
+    if (timeRangeRe.test(c)) timeRangeCols.push(i);
+    else if (clockRe.test(c)) clockCols.push(i);
+  }
+  const classifyCount = (cols) => {
+    if (cols.length >= 96 && cols.length <= 104) return { cols, interval: 15, slotsPerDay: 96 };
+    if (cols.length >= 48 && cols.length <= 52) return { cols, interval: 30, slotsPerDay: 48 };
+    if (cols.length >= 24 && cols.length <= 26) return { cols, interval: 60, slotsPerDay: 24 };
+    return null;
+  };
+  let found = classifyCount(timeRangeCols);
+  if (found) return { ...found, kind: "range" };
+  found = classifyCount(clockCols);
+  if (found) return { ...found, kind: "clock" };
+
+  // Indexed interval labels: EA1..EA96, EI1..EI96, Q1..Q96, H1..H24, H0..H23, Hour 1..24, 1..96, 00..23
+  const groups = new Map();
+  for (let i = 0; i < hdr.length; i++) {
+    const c = cleanUnit(hdr[i] || "");
+    const m = c.match(/^([a-zA-Z]*)[\s_-]*(\d{1,3})$/);
+    if (!m) continue;
+    const prefix = m[1].toLowerCase();
+    const idx = Number(m[2]);
+    if (prefix && !/^(?:ea|ei|er|e|q|qh|h|hr|hour|ora|ore|int|interval|slot|step|p|v|m|t)$/.test(prefix)) continue;
+    if (!groups.has(prefix)) groups.set(prefix, []);
+    groups.get(prefix).push({ col: i, idx });
+  }
+  for (const [prefix, items] of groups.entries()) {
+    if (items.length < 24) continue;
+    const first = items[0].idx;
+    if (first !== 0 && first !== 1) continue;
+    let sequential = true;
+    for (let k = 1; k < items.length; k++) {
+      if (items[k].idx !== items[k - 1].idx + 1) { sequential = false; break; }
+    }
+    if (!sequential) continue;
+    const res = classifyCount(items.map((x) => x.col));
+    if (res) return { ...res, kind: "indexed", prefix };
+  }
+  return null;
+}
+
+/**
+ * Parse wide daily matrix CSVs (1 row per day with 96 quarter-hour, 48 half-hour or 24 hourly columns),
+ * such as Italian e-distribuzione "Curve di carico" exports (with optional Tipo Dato / Prelievo / Immissione / Reattiva).
+ */
+function parseWideDaily(rows, delimiter) {
+  let hdrIdx = -1, hdr = null, slotInfo = null;
+  for (let i = 0; i < Math.min(10, rows.length); i++) {
+    const cand = rows[i].map((c) => c.trim().replace(/^"|"$/g, ""));
+    const info = findWideSlots(cand);
+    if (info) { hdrIdx = i; hdr = cand; slotInfo = info; break; }
+  }
+  if (!slotInfo) return null;
+
+  const body = rows.slice(hdrIdx + 1).filter((r) => r.length >= Math.min(25, slotInfo.slotsPerDay));
+  if (!body.length) return null;
+
+  const sampleBody = body.slice(0, 50);
+  const flat = sampleBody.flat();
+  const dec = delimiter === ";"
+    || flat.some((c) => /^-?\d+,\d{1,2}$/.test(c.trim()) || /^-?\d+,\d{4,}$/.test(c.trim()))
+    || (flat.some((c) => /^-?\d+,\d{3}$/.test(c.trim())) && !flat.some((c) => /^-?\d+\.\d+$/.test(c.trim())));
+  const num = (c) => toNumber(c, dec);
+
+  const parseWideDate = (cell, mdFirst = false) => {
+    const s = String(cell || "").trim().replace(/^"|"$/g, "");
+    if (!s) return NaN;
+    const m8 = s.match(/^(\d{4})(\d{2})(\d{2})$/);
+    if (m8) return validUtc(+m8[1], +m8[2], +m8[3], 0, 0);
+    const t = parseStamp(s, { mdFirst });
+    if (Number.isNaN(t)) return NaN;
+    const dt = new Date(t);
+    return Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate());
+  };
+
+  const slotSet = new Set(slotInfo.cols);
+  const metaCols = [];
+  for (let ci = 0; ci < hdr.length; ci++) if (!slotSet.has(ci)) metaCols.push(ci);
+  if (!metaCols.length) return null;
+
+  const dateHits = (ci) => sampleBody.filter((r) => !Number.isNaN(parseWideDate(r[ci], false)) || !Number.isNaN(parseWideDate(r[ci], true))).length;
+  const dateHdrRe = /^(?:data|giorno|date|datum|day|fecha|jour)\b|\b(?:data|date|datum|giorno)\b/i;
+  let dateCol = -1, dateBest = 0;
+  for (const ci of metaCols) {
+    if (!dateHdrRe.test(hdr[ci] || "")) continue;
+    const hits = dateHits(ci);
+    if (hits >= sampleBody.length * 0.5 && hits > dateBest) { dateBest = hits; dateCol = ci; }
+  }
+  if (dateCol < 0) {
+    for (const ci of metaCols) {
+      const hits = dateHits(ci);
+      if (hits >= sampleBody.length * 0.5 && hits > dateBest) { dateBest = hits; dateCol = ci; }
+    }
+  }
+  if (dateCol < 0) return null;
+
+  let aGt12 = 0, bGt12 = 0;
+  const stride = Math.max(1, Math.floor(body.length / 1000));
+  for (let i = 0; i < body.length; i += stride) {
+    const m = String(body[i][dateCol] ?? "").trim().replace(/^"|"$/g, "").match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})\b/);
+    if (!m) continue;
+    if (+m[1] > 12) aGt12++;
+    if (+m[2] > 12) bGt12++;
+  }
+  const mdFirst = bGt12 > 0 && aGt12 === 0;
+
+  const reactiveRe = /reattiv|reactive|\bvarh\b|kvar|\b(?:er|erc|eri|erip|erii)\b|\bgas\b|\baardgas\b/i;
+  const exportRe = /immiss|immess|\bexport\b|inject|terug|einspeis|cedut|\bei\b|\beai\b|\ba-$/i;
+  const importRe = /preliev|prelev|\bimport\b|afname|bezug|consum|\bea\b|\beap\b|\ba\+$/i;
+  const activeRe = /attiva|\bactive\b/i;
+  const unitValRe = /^(?:k?wh|mwh|k?w|k?varh|m3|m³)$/i;
+
+  const typeSample = body.slice(0, 200);
+  let unitCol = -1;
+  for (const ci of metaCols) {
+    if (ci === dateCol) continue;
+    const h = hdr[ci] || "";
+    if (/unit|udm|\bum\b|eenheid|misura/i.test(h) && !/tipo|type/i.test(h)) { unitCol = ci; break; }
+    if (typeSample.some((r) => unitValRe.test(String(r[ci] || "").trim().replace(/^"|"$/g, "")))) { unitCol = ci; break; }
+  }
+  let typeCol = -1;
+  for (const ci of metaCols) {
+    if (ci === dateCol || ci === unitCol) continue;
+    const h = hdr[ci] || "";
+    const vals = typeSample.map((r) => String(r[ci] || "").trim().replace(/^"|"$/g, ""));
+    if (/tipo|type|energia|energy|direz|direction|flusso|flow|grandezza|register|canal|channel/i.test(h)
+      && vals.some((v) => reactiveRe.test(v) || exportRe.test(v) || importRe.test(v) || activeRe.test(v))) {
+      typeCol = ci;
+      break;
+    }
+  }
+  if (typeCol < 0) {
+    for (const ci of metaCols) {
+      if (ci === dateCol || ci === unitCol) continue;
+      const vals = typeSample.map((r) => String(r[ci] || "").trim().replace(/^"|"$/g, ""));
+      if (vals.some((v) => !/^IT\d{3}E/i.test(v) && (reactiveRe.test(v) || exportRe.test(v) || importRe.test(v)))) {
+        typeCol = ci;
+        break;
+      }
+    }
+  }
+
+  // Compute start minute offset within the day for each slot column
+  const slotMinutes = slotInfo.cols.map((col, k) => {
+    if (slotInfo.cols.length === slotInfo.slotsPerDay) return k * slotInfo.interval;
+    if (slotInfo.kind === "range" || slotInfo.kind === "clock") {
+      const m = (hdr[col] || "").match(/^(\d{1,2})[:.](\d{2})/);
+      if (m) {
+        let mins = (+m[1]) * 60 + (+m[2]);
+        if (slotInfo.kind === "clock") {
+          const m0 = (hdr[slotInfo.cols[0]] || "").match(/^(\d{1,2})[:.](\d{2})/);
+          if (m0 && (+m0[1]) * 60 + (+m0[2]) === slotInfo.interval) mins -= slotInfo.interval;
+        }
+        return Math.max(0, Math.min(1440 - slotInfo.interval, mins));
+      }
+    }
+    if (k < slotInfo.slotsPerDay) return k * slotInfo.interval;
+    // Trailing DST repeated-hour slots fold into the 02:00 hour
+    return 120 + (k - slotInfo.slotsPerDay) * slotInfo.interval;
+  });
+
+  const hdrUnit = unitFactor(hdr[slotInfo.cols[0]]) || unitFactor(hdr[dateCol]);
+  const byTime = new Map();
+  let hasExport = false;
+
+  for (const r of body) {
+    const dayStart = parseWideDate(r[dateCol], mdFirst);
+    if (Number.isNaN(dayStart)) continue;
+    let isExport = false;
+    if (typeCol >= 0) {
+      const tv = String(r[typeCol] || "").trim().replace(/^"|"$/g, "");
+      if (reactiveRe.test(tv)) continue;
+      if (exportRe.test(tv)) isExport = true;
+      else if (importRe.test(tv) || activeRe.test(tv)) isExport = false;
+      else if (tv) continue;
+    }
+    let scale = hdrUnit ? (hdrUnit.energy ? hdrUnit.k : (hdrUnit.k * slotInfo.interval) / 60) : 1;
+    if (unitCol >= 0) {
+      const u = String(r[unitCol] || "").trim().replace(/^"|"$/g, "").toLowerCase();
+      if (/varh|m3|m³/.test(u)) continue;
+      if (u === "wh") scale = 0.001;
+      else if (u === "mwh") scale = 1000;
+      else if (u === "kw") scale = slotInfo.interval / 60;
+      else if (u === "w") scale = slotInfo.interval / 60000;
+      else if (u === "kwh") scale = 1;
+    }
+    for (let k = 0; k < slotInfo.cols.length; k++) {
+      const raw = r[slotInfo.cols[k]];
+      if (raw === undefined || !String(raw).trim()) continue;
+      const v = num(raw);
+      if (Number.isNaN(v) || v < 0) continue;
+      const kwh = v * scale;
+      if (kwh >= 500) continue;
+      const t = dayStart + slotMinutes[k] * 60000;
+      let o = byTime.get(t);
+      if (!o) { o = { t, kwh: 0, exp: 0, dt: slotInfo.interval }; byTime.set(t, o); }
+      if (isExport) { o.exp += kwh; if (kwh > 0) hasExport = true; }
+      else o.kwh += kwh;
+    }
+  }
+
+  const readings = [...byTime.values()].sort((a, b) => a.t - b.t);
+  if (readings.length < 10) return null;
+  if (!hasExport) for (const r of readings) delete r.exp;
+
+  const isItalian = hdr.some((h) => /^(?:data|giorno|tipo(?:\s+dato|\s+energia)?|pod|energia|ea\d+|ei\d+)$/i.test(h))
+    || (typeCol >= 0 && typeSample.some((r) => /preliev|prelev|immiss|immess|reattiv|\b(?:ea|ei|er)\b/i.test(r[typeCol] || "")));
+  const format = slotInfo.interval === 15 && (isItalian || slotInfo.kind === "range") ? "e-distribuzione" : "wide-daily";
+  return {
+    readings,
+    interval: slotInfo.interval,
+    hasExport,
+    multi: hasExport,
+    format,
+    columns: {
+      time: hdr[dateCol] || `column ${dateCol + 1}`,
+      value: `${slotInfo.slotsPerDay}×${slotInfo.interval}m ${format === "e-distribuzione" ? "Prelievo" : "Import"}`,
+      ...(hasExport ? { export: `${slotInfo.slotsPerDay}×${slotInfo.interval}m ${format === "e-distribuzione" ? "Immissione" : "Export"}` } : {}),
+    },
+    warnings: [],
+  };
+}
+
 /**
  * Parse smart-meter CSV or Green Button XML text.
- * Supports generic CSV, HomeWizard/P1, Fluvius (BE), NEM12 (AU), Green Button XML (US/CA) & Octopus (UK/EU).
+ * Supports generic CSV, HomeWizard/P1, Fluvius (BE), e-distribuzione (IT) / wide daily matrix,
+ * NEM12 (AU), Green Button XML (US/CA) & Octopus (UK/EU).
  * Returns { readings: [{t, kwh, exp?, dt}], interval (min), columns, warnings, format? }.
  */
 export function parseCsv(text) {
@@ -323,9 +557,11 @@ export function parseCsv(text) {
   if (/^100,NEM12\b/i.test(lines[0]) || (lines.some((l) => /^200,/.test(l)) && lines.some((l) => /^300,\d{8},/.test(l)))) {
     return parseNem12(lines);
   }
-  if (lines.length < 10) throw new Error("The file has fewer than 10 rows.");
   const d = detectDelimiter(lines);
   const rows = lines.map((l) => splitCsvLine(l, d));
+  const wide = parseWideDaily(rows, d);
+  if (wide) return wide;
+  if (lines.length < 10) throw new Error("The file has fewer than 10 rows.");
   // header = first row with a non-numeric, non-date cell
   let headerIdx = -1;
   for (let i = 0; i < Math.min(5, rows.length); i++) {

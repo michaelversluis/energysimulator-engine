@@ -374,3 +374,133 @@ test("does not false-flag EU/US DST spring-forward jump (01:45 -> 03:00) on 15-m
   assert.equal(m.peaksFlattened, false, "peaksFlattened stays false across clean DST jump");
   assert.ok(!m.warnings.some((w) => /capacity tariff/i.test(w)), "no false capacity-tariff gap warning");
 });
+
+test("Italian e-distribuzione 96-column daily matrix CSV parses exact 35,040 quarter-hour readings", () => {
+  const slots = [];
+  for (let s = 0; s < 96; s++) {
+    const m1 = s * 15, m2 = (s + 1) * 15;
+    const h1 = pad(Math.floor(m1 / 60)), mm1 = pad(m1 % 60);
+    const h2 = pad(Math.floor((m2 % 1440) / 60)), mm2 = pad(m2 % 60);
+    slots.push(`${h1}:${mm1}-${h2}:${mm2}`);
+  }
+  const lines = [`Data;${slots.join(";")}`];
+  const from = Date.UTC(2025, 0, 1);
+  for (let d = 0; d < 365; d++) {
+    const dt = new Date(from + d * 86400000);
+    const dateStr = `${pad(dt.getUTCDate())}/${pad(dt.getUTCMonth() + 1)}/${dt.getUTCFullYear()}`;
+    // 0.100 kWh per 15-min slot = 9.6 kWh/day = exact 3,504 kWh/yr
+    lines.push(`${dateStr};${Array.from({ length: 96 }, () => "0,100").join(";")}`);
+  }
+  const m = importMeterCsv(lines.join("\n"));
+  assert.equal(m.format, "e-distribuzione");
+  assert.equal(m.interval, 15);
+  assert.equal(m.peaksFlattened, false);
+  assert.equal(m.flattenedReadings, 0);
+  assert.equal(m.mode, "full");
+  assert.equal(m.readings, 35040);
+  assert.equal(m.load.length, 35040);
+  near(m.kwhYear, 3504, 0.01, "365 × 96 × 0.100 kWh = exact 3,504 kWh (not 36.5 kWh)");
+
+  // Verify real 15-min peak power is preserved for grid_power_limit_kw / capacity tariff
+  lines[11] = lines[11].replace(";0,100;", ";1,500;"); // 1.5 kWh in 15 min = 6.0 kW
+  const mPeak = importMeterCsv(lines.join("\n"), { capacityTariff: 50 });
+  assert.equal(mPeak.peaksFlattened, false);
+  near(Math.max(...mPeak.load) * 4, 6.0, 0.01, "6 kW 15-min peak preserved");
+  const sim = simulate({ consumption_kwh: 1, measured: mPeak.load, pv_kwp: 4, battery_kwh: 5, grid_power_limit_kw: 3 });
+  near(sim.gridLimit.pvMaxPeakKw, 6.0, 0.05, "engine sees exact 6 kW peak from e-distribuzione matrix");
+});
+
+test("e-distribuzione 96-column CSV with Tipo column separates Prelievo, Immissione and skips Reattiva", () => {
+  const slots = [];
+  for (let s = 0; s < 96; s++) {
+    const m1 = s * 15, m2 = (s + 1) * 15;
+    slots.push(`${pad(Math.floor(m1 / 60))}:${pad(m1 % 60)}-${pad(Math.floor((m2 % 1440) / 60))}:${pad(m2 % 60)}`);
+  }
+  const lines = [`POD;Data;Tipo;${slots.join(";")}`];
+  const from = Date.UTC(2025, 0, 1);
+  for (let d = 0; d < 365; d++) {
+    const dt = new Date(from + d * 86400000);
+    const dateStr = `${pad(dt.getUTCDate())}/${pad(dt.getUTCMonth() + 1)}/${dt.getUTCFullYear()}`;
+    const impVals = Array.from({ length: 96 }, () => "0,100").join(";");
+    // Export 0.250 kWh/step between 10:00 and 15:00 (20 steps = 5 kWh/day = 1,825 kWh/yr)
+    const expVals = Array.from({ length: 96 }, (_, s) => (s >= 40 && s < 60 ? "0,250" : "0,000")).join(";");
+    const reactVals = Array.from({ length: 96 }, () => "0,500").join(";");
+    lines.push(`IT001E12345678;${dateStr};Prelievo;${impVals}`);
+    lines.push(`IT001E12345678;${dateStr};Immissione;${expVals}`);
+    lines.push(`IT001E12345678;${dateStr};Reattiva;${reactVals}`);
+  }
+  const m = importMeterCsv(lines.join("\n"));
+  assert.equal(m.format, "e-distribuzione");
+  assert.equal(m.interval, 15);
+  assert.equal(m.peaksFlattened, false);
+  assert.equal(m.mode, "full");
+  assert.equal(m.readings, 35040);
+  near(m.kwhYear, 3504, 0.01, "Prelievo import total exact");
+  near(m.exportKwhYear, 1825, 0.01, "Immissione export total exact (Reattiva skipped)");
+  assert.equal(m.export.length, 35040);
+
+  // Also test EA/EI/ER codes with EA1..EA96 headers
+  const eaHdr = `Data;Tipo Dato;${Array.from({ length: 96 }, (_, i) => `EA${i + 1}`).join(";")}`;
+  const eaLines = [eaHdr];
+  for (let d = 0; d < 10; d++) {
+    const dt = new Date(from + d * 86400000);
+    const dateStr = `${pad(dt.getUTCDate())}-${pad(dt.getUTCMonth() + 1)}-${dt.getUTCFullYear()}`;
+    eaLines.push(`${dateStr};EA;${Array.from({ length: 96 }, () => "0,125").join(";")}`);
+    eaLines.push(`${dateStr};EI;${Array.from({ length: 96 }, () => "0,050").join(";")}`);
+    eaLines.push(`${dateStr};ER;${Array.from({ length: 96 }, () => "9,999").join(";")}`);
+  }
+  const pEa = parseCsv(eaLines.join("\n"));
+  assert.equal(pEa.format, "e-distribuzione");
+  assert.equal(pEa.interval, 15);
+  assert.equal(pEa.hasExport, true);
+  assert.equal(pEa.readings.length, 960);
+  near(pEa.readings.reduce((a, r) => a + r.kwh, 0), 10 * 96 * 0.125, 0.01, "EA import exact");
+  near(pEa.readings.reduce((a, r) => a + r.exp, 0), 10 * 96 * 0.05, 0.01, "EI export exact (ER skipped)");
+});
+
+test("wide daily matrix 24-column hourly CSV and short 7-day 96-column CSV parse cleanly", () => {
+  const from = Date.UTC(2025, 0, 1);
+  // 24-column hourly CSV with 00:00..23:00 headers
+  const hdr24 = `Date,${Array.from({ length: 24 }, (_, h) => `${pad(h)}:00`).join(",")}`;
+  const lines24 = [hdr24];
+  for (let d = 0; d < 365; d++) {
+    const dt = new Date(from + d * 86400000);
+    const dateStr = `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())}`;
+    lines24.push(`${dateStr},${Array.from({ length: 24 }, () => "0.400").join(",")}`);
+  }
+  const m24 = importMeterCsv(lines24.join("\n"));
+  assert.equal(m24.format, "wide-daily");
+  assert.equal(m24.interval, 60);
+  assert.equal(m24.peaksFlattened, true);
+  assert.equal(m24.mode, "full");
+  assert.equal(m24.readings, 8760);
+  near(m24.kwhYear, 3504, 0.01, "365 × 24 × 0.400 = 3,504 kWh");
+
+  // 24-column H1..H24 European semicolon CSV
+  const hdrH = `Datum;${Array.from({ length: 24 }, (_, h) => `H${h + 1}`).join(";")}`;
+  const linesH = [hdrH];
+  for (let d = 0; d < 365; d++) {
+    const dt = new Date(from + d * 86400000);
+    const dateStr = `${pad(dt.getUTCDate())}-${pad(dt.getUTCMonth() + 1)}-${dt.getUTCFullYear()}`;
+    linesH.push(`${dateStr};${Array.from({ length: 24 }, () => "0,400").join(";")}`);
+  }
+  const mH = importMeterCsv(linesH.join("\n"));
+  assert.equal(mH.format, "wide-daily");
+  assert.equal(mH.interval, 60);
+  near(mH.kwhYear, 3504, 0.01, "H1..H24 hourly total exact");
+
+  // Short 7-day wide 96-column CSV (<10 lines, 672 readings -> shape mode, does not fail row-count check)
+  const hdrQ = `Date,${Array.from({ length: 96 }, (_, i) => `Q${i + 1}`).join(",")}`;
+  const linesQ = [hdrQ];
+  for (let d = 0; d < 7; d++) {
+    const dt = new Date(from + d * 86400000);
+    const dateStr = `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())}`;
+    linesQ.push(`${dateStr},${Array.from({ length: 96 }, () => "0.100").join(",")}`);
+  }
+  const mQ = importMeterCsv(linesQ.join("\n"));
+  assert.equal(mQ.format, "wide-daily");
+  assert.equal(mQ.interval, 15);
+  assert.equal(mQ.peaksFlattened, false);
+  assert.equal(mQ.mode, "shape");
+  assert.equal(mQ.readings, 672);
+});

@@ -47,12 +47,13 @@ export const DEFAULTS = {
   capacity_tariff_per_kw_year: 0, // annual grid charge per kW of average monthly 15-min peak (e.g. ~50 €/kW/yr in BE Flanders)
   capacity_min_kw: 2.5, // statutory minimum billed monthly peak in kW (2.5 kW in Flanders; 0 for pure peak billing)
   peak_shaving_kw: 0, // optional grid-import cap (kW) for battery/V2H peak shaving (0 = auto when capacity tariff > 0)
+  grid_power_limit_kw: 0, // optional contracted grid import power limit in kW (0 = unlimited, clamped 0..100; e.g. 3, 4.5 or 6 kW for IT/ES meters)
   net_metering: "none", // 'none' | 'annual' (flat tariff only)
   tariff: "flat", // 'flat' | 'daynight' | 'tou' | 'dynamic'
   night_price: 0.22, // daynight: import price during night hours (import_price = day price)
   night_from: 23, // daynight: first night hour
   night_to: 7, // daynight: first day hour
-  tou_schedule: null, // tou: preset key in TOU_PRESETS or array of { from, to, import, export?, days?: 'all'|'weekday'|'weekend', season?: 'all'|'winter'|'summer' }; half hours as 17.5
+  tou_schedule: null, // tou: preset key in TOU_PRESETS or array of { from, to, import, export?, days?: 'all'|'weekday'|'weekend'|'saturday'|'sunday', season?: 'all'|'winter'|'summer' }; half hours as 17.5
   spot_prices: null, // dynamic: 8760 hourly day-ahead prices (per kWh) for the chosen country
   battery_grid_export: false, // dynamic / tou: allow battery to discharge spare charge back to grid at peak prices
   energy_tax: 0, // per-kWh energy tax in import_price (e.g. 0.134 in NL) for double-tax trading calculations
@@ -62,6 +63,7 @@ export const DEFAULTS = {
   battery_cost_per_kwh: 600,
   subsidy_pct: 0, // optional percentage subsidy or VAT refund on investment (e.g. 21 for 21% VAT refund)
   subsidy_amount: 0, // optional flat subsidy subtracted from investment (battery first, then solar)
+  subsidy_spread_years: 0, // 0 = upfront Year-0 discount; >0 (clamped 0..20) = equal annual tax-credit installments over Years 1..N (e.g. 10 for IT detrazione fiscale)
   price_inflation_pct: 0, // annual electricity price growth (%) for multi-year cashflow projection
   interest_pct: 0, // annual interest / financing discount rate (%) for multi-year cashflow projection
   pv_degradation_pct: 0.5, // annual solar panel yield degradation (%)
@@ -263,11 +265,12 @@ export const TOU_PRESETS = {
   },
   it_f123: {
     label: "Italy F1 / F2 / F3 (ARERA)",
-    country: "IT", currency: "€", import_price: 0.27, export_price: 0.10,
+    country: "IT", currency: "€", import_price: 0.23, export_price: 0.10,
     windows: [
       { from: 8, to: 19, import: 0.31, export: 0.10, days: "weekday" },
-      { from: 23, to: 7, import: 0.22, export: 0.10, days: "all" },
-      { from: 0, to: 24, import: 0.22, export: 0.10, days: "weekend" },
+      { from: 7, to: 8, import: 0.27, export: 0.10, days: "weekday" },
+      { from: 19, to: 23, import: 0.27, export: 0.10, days: "weekday" },
+      { from: 7, to: 23, import: 0.27, export: 0.10, days: "saturday" },
     ],
   },
   fr_hchp: {
@@ -284,8 +287,8 @@ export const TOU_PRESETS = {
  * tariff (one price all year, the original model).
  * - daynight: import_price by day, night_price between night_from and night_to; export flat.
  * - tou: multi-window Time-of-Use schedule (preset key in TOU_PRESETS or array of window rules)
- *   supporting asymmetric import/export prices, weekday/weekend schedules, quarter-hour window
- *   edges (17.5 = 17:30) and winter/summer windows (summer = Daylight Saving Time days).
+ *   supporting asymmetric import/export prices, weekday/weekend/saturday/sunday schedules, quarter-hour
+ *   window edges (17.5 = 17:30) and winter/summer windows (summer = Daylight Saving Time days).
  * - dynamic: real hourly day-ahead prices (spot_prices, 8760 values) shifted so that the year
  *   average equals the visitor's own import / export price. The hourly pattern is real; the
  *   level (taxes, supplier margin) stays the visitor's.
@@ -311,14 +314,18 @@ export function stepPrices(input) {
       const baseImp = preset ? preset.import_price : input.import_price;
       const baseExp = preset ? preset.export_price : input.export_price;
       const imp = new Float64Array(n), exp = new Float64Array(n);
-      // Precompute one day of quarter-hours per day type: [weekday, weekend] x [winter, summer].
-      const table = (summer, weekend) => ({
-        summer, weekend,
+      // Precompute one day of quarter-hours per day type: [weekday, saturday, sunday] x [winter, summer].
+      const table = (summer, dayType) => ({
+        summer, dayType,
         imp: new Float64Array(STEPS_PER_DAY).fill(baseImp),
         exp: new Float64Array(STEPS_PER_DAY).fill(baseExp),
       });
-      const winterTables = [table(false, false), table(false, true)];
-      const summerTables = [table(true, false), table(true, true)];
+      const winterTables = [table(false, "weekday"), table(false, "saturday"), table(false, "sunday")];
+      const summerTables = [table(true, "weekday"), table(true, "saturday"), table(true, "sunday")];
+      const matchDay = (dMode, dayType) =>
+        dMode === "all" ||
+        dMode === dayType ||
+        (dMode === "weekend" && (dayType === "saturday" || dayType === "sunday"));
       for (const w of windows) {
         if (!w || typeof w !== "object") continue;
         const from = Number(w.from), to = Number(w.to);
@@ -327,7 +334,7 @@ export function stepPrices(input) {
         if (!Number.isFinite(from) || !Number.isFinite(to) || !Number.isFinite(wImp)) continue;
         const dMode = w.days || "all", sMode = w.season || "all";
         for (const t of [...winterTables, ...summerTables]) {
-          if (dMode !== "all" && dMode !== (t.weekend ? "weekend" : "weekday")) continue;
+          if (!matchDay(dMode, t.dayType)) continue;
           if (sMode !== "all" && sMode !== (t.summer ? "summer" : "winter")) continue;
           for (let s = 0; s < STEPS_PER_DAY; s++) {
             const h = s * STEP_H;
@@ -339,8 +346,9 @@ export function stepPrices(input) {
         }
       }
       for (let d = 0; d < DAYS; d++) {
-        const isWe = (d + 3) % 7 >= 5;
-        const t = (isDstDay(d, input.hemisphere) ? summerTables : winterTables)[isWe ? 1 : 0];
+        const wd = (d + 3) % 7; // 0=Mon..4=Fri, 5=Sat, 6=Sun
+        const dtIdx = wd === 5 ? 1 : wd === 6 ? 2 : 0;
+        const t = (isDstDay(d, input.hemisphere) ? summerTables : winterTables)[dtIdx];
         const base = d * STEPS_PER_DAY;
         for (let s = 0; s < STEPS_PER_DAY; s++) {
           imp[base + s] = t.imp[s];
@@ -1350,6 +1358,19 @@ function costOf(imported, exported, input) {
   return imported * input.import_price - exported * (input.export_price - fee);
 }
 
+function resolveSpreadYears(input) {
+  return Math.round(Math.min(20, Math.max(0, Number(input.subsidy_spread_years) || 0)));
+}
+
+function simplePayback(capex, saving, subsidy, spreadYrs) {
+  if (!(saving > 0)) return null;
+  if (spreadYrs <= 0 || !(subsidy > 0)) return capex / saving;
+  const annualCredit = subsidy / spreadYrs;
+  const inflowDuring = saving + annualCredit;
+  if (inflowDuring * spreadYrs >= capex) return capex / inflowDuring;
+  return spreadYrs + (capex - inflowDuring * spreadYrs) / saving;
+}
+
 function netCapex(input) {
   const subPct = Math.max(0, Math.min(100, Number(input.subsidy_pct) || 0)) / 100;
   const subAmt = Math.max(0, Number(input.subsidy_amount) || 0);
@@ -1368,7 +1389,9 @@ function netCapex(input) {
       pvCapex = Math.max(0, pvCapex - subAmt);
     }
   }
-  return { pvCapex, batCapex };
+  const pvSubsidy = rawPv - pvCapex;
+  const batSubsidy = rawBat - batCapex;
+  return { pvCapex, batCapex, rawPv, rawBat, pvSubsidy, batSubsidy };
 }
 
 /** Run the three scenarios the page compares. */
@@ -1387,6 +1410,7 @@ export function simulate(raw) {
   const capRate = Math.max(0, Number(input.capacity_tariff_per_kw_year) || 0);
   const minPeakKw = Math.max(0, Number(input.capacity_min_kw ?? 2.5));
   const customPeakKw = Math.max(0, Number(input.peak_shaving_kw) || 0);
+  const gridLimitKw = Math.max(0, Math.min(100, Number(input.grid_power_limit_kw) || 0));
   const v2hEnabled = !!input.v2h_enabled && Number(input.v2h_kwh) > 0;
   const v2hKwh = v2hEnabled ? Math.max(0, Number(input.v2h_kwh) || 0) : 0;
   const v2hPowerKw = Math.max(1.4, Math.min(22, Number(input.v2h_power_kw) || 7.4));
@@ -1425,14 +1449,20 @@ export function simulate(raw) {
 
   const resolvePeakTarget = (batKwh, carKwh) => {
     if (customPeakKw > 0) return customPeakKw;
-    if (!(capRate > 0)) return 0;
-    const batPower = batKwh > 0 ? (batteryMaxKw > 0 ? batteryMaxKw : batKwh * BATTERY.powerFactorC) : 0;
-    const storPower = batPower + (carKwh > 0 ? v2hPowerKw : 0);
-    const batFloorPct = Math.max(BATTERY.minSocPct, backupReservePct);
-    const storUsable = batKwh * (1 - batFloorPct / 100) + carKwh;
-    // Sustainable peak shave over a multi-hour evening/EV peak (power AND energy limited).
-    const shaveKw = Math.min(storPower * 0.85, (storUsable * Math.sqrt(BATTERY.roundTrip)) / 5.0);
-    return Math.max(minPeakKw, pvPeaks.avgPeakKw - shaveKw);
+    let autoPeakCap = 0;
+    if (capRate > 0) {
+      const batPower = batKwh > 0 ? (batteryMaxKw > 0 ? batteryMaxKw : batKwh * BATTERY.powerFactorC) : 0;
+      const storPower = batPower + (carKwh > 0 ? v2hPowerKw : 0);
+      const batFloorPct = Math.max(BATTERY.minSocPct, backupReservePct);
+      const storUsable = batKwh * (1 - batFloorPct / 100) + carKwh;
+      // Sustainable peak shave over a multi-hour evening/EV peak (power AND energy limited).
+      const shaveKw = Math.min(storPower * 0.85, (storUsable * Math.sqrt(BATTERY.roundTrip)) / 5.0);
+      autoPeakCap = Math.max(minPeakKw, pvPeaks.avgPeakKw - shaveKw);
+    }
+    if (gridLimitKw > 0 && (batKwh > 0 || carKwh > 0)) {
+      return autoPeakCap > 0 ? Math.min(autoPeakCap, gridLimitKw) : gridLimitKw;
+    }
+    return autoPeakCap;
   };
 
   const makeOpts = (batKwh, carKwh) => {
@@ -1484,9 +1514,16 @@ export function simulate(raw) {
   const costPvV2h = v2hEnabled ? energyCost(pvV2h) + v2hCapCost : costPv;
   const costPvBat = batteryKwh > 0 ? energyCost(pvBat) + batCapCost : costPvV2h;
 
-  const { pvCapex, batCapex } = netCapex(input);
+  const spreadYrs = resolveSpreadYears(input);
+  const { pvCapex: netPvCapex, batCapex: netBatCapex, rawPv, rawBat, pvSubsidy, batSubsidy } = netCapex(input);
   const subPct = Math.max(0, Math.min(100, Number(input.subsidy_pct) || 0)) / 100;
-  const v2hCapex = v2hEnabled ? Math.max(0, Number(input.v2h_cost) || 0) * (1 - subPct) : 0;
+  const rawV2h = v2hEnabled ? Math.max(0, Number(input.v2h_cost) || 0) : 0;
+  const netV2hCapex = rawV2h * (1 - subPct);
+  const v2hSubsidy = rawV2h - netV2hCapex;
+  const pvCapex = spreadYrs > 0 ? rawPv : netPvCapex;
+  const batCapex = spreadYrs > 0 ? rawBat : netBatCapex;
+  const v2hCapex = spreadYrs > 0 ? rawV2h : netV2hCapex;
+  const totalSubsidy = spreadYrs > 0 ? (pvSubsidy + batSubsidy + v2hSubsidy) : 0;
 
   const savingPv = costBase - costPv;
   const savingV2h = costPv - costPvV2h;
@@ -1529,6 +1566,31 @@ export function simulate(raw) {
   const reserveKwh = batteryKwh * (backupReservePct / 100);
   const avgLoadKw = pvBat.consumed / (DAYS * 24);
 
+  let pvMaxStep = 0, batMaxStep = 0;
+  let pvExceedSteps = 0, batExceedSteps = 0;
+  const pvImp = pvOnly.importSeries;
+  const batImp = pvBat.importSeries;
+  const limitEps = gridLimitKw + 1e-6;
+  for (let i = 0; i < pvImp.length; i++) {
+    const pvS = pvImp[i];
+    const batS = batImp[i];
+    if (pvS > pvMaxStep) pvMaxStep = pvS;
+    if (batS > batMaxStep) batMaxStep = batS;
+    if (gridLimitKw > 0) {
+      if (pvS * 4 > limitEps) pvExceedSteps++;
+      if (batS * 4 > limitEps) batExceedSteps++;
+    }
+  }
+  const gridLimit = {
+    limitKw: gridLimitKw,
+    pvExceedSteps,
+    pvExceedHours: pvExceedSteps * STEP_H,
+    batExceedSteps,
+    batExceedHours: batExceedSteps * STEP_H,
+    pvMaxPeakKw: pvMaxStep * 4,
+    batMaxPeakKw: batMaxStep * 4,
+  };
+
   return {
     input,
     measuredSolar: !!measuredSun,
@@ -1555,7 +1617,7 @@ export function simulate(raw) {
       selfConsumptionPct: pct(pvOnly.direct, pvOnly.produced),
       selfSufficiencyPct: pct(pvOnly.direct, pvOnly.consumed),
       capex: pvCapex,
-      paybackYears: !input.pv_existing && savingPv > 0 ? pvCapex / savingPv : null,
+      paybackYears: !input.pv_existing ? simplePayback(pvCapex, savingPv, pvSubsidy, spreadYrs) : null,
     },
     v2h: {
       enabled: v2hEnabled,
@@ -1568,7 +1630,7 @@ export function simulate(raw) {
       capacityCost: v2hCapCost,
       peakShavingSaving: pvCapCost - v2hCapCost,
       capex: v2hCapex,
-      paybackYears: v2hEnabled && savingV2h > 0 ? v2hCapex / savingV2h : null,
+      paybackYears: v2hEnabled ? simplePayback(v2hCapex, savingV2h, v2hSubsidy, spreadYrs) : null,
     },
     battery: {
       cost: costPvBat,
@@ -1592,8 +1654,8 @@ export function simulate(raw) {
       selfConsumptionPct: pct(solarSelfUsedPreLoss, pvBat.produced),
       selfSufficiencyPct: pct(pvBat.direct + totalSolarDischarged, pvBat.consumed),
       capex: batCapex,
-      paybackYears: savingBat > 0 ? batCapex / savingBat : null,
-      paybackTotalYears: newSaving > 0 ? newCapex / newSaving : null,
+      paybackYears: simplePayback(batCapex, savingBat, batSubsidy, spreadYrs),
+      paybackTotalYears: simplePayback(newCapex, newSaving, totalSubsidy, spreadYrs),
     },
     backup: {
       reservePct: backupReservePct,
@@ -1610,6 +1672,7 @@ export function simulate(raw) {
       outageCoveredPct,
       generatorSaving,
     },
+    gridLimit,
     series: { load, sun, pvBat, prices },
   };
 }
@@ -1653,10 +1716,14 @@ export const VERDICT = {
 };
 
 /** What a battery leaves over its life: the yearly saving, shrinking with wear and
- *  discounted for interest, minus the purchase price. */
-export function lifetimeValue(saving, capex, years = VERDICT.years) {
+ *  discounted for interest (plus optional annual tax-credit installments), minus the upfront purchase price. */
+export function lifetimeValue(saving, capex, years = VERDICT.years, annualTaxCredit = 0, spreadYears = 0) {
   let v = -capex;
-  for (let y = 1; y <= years; y++) v += (saving * (1 - VERDICT.fade) ** (y - 1)) / (1 + VERDICT.discount) ** y;
+  for (let y = 1; y <= years; y++) {
+    const energy = saving * (1 - VERDICT.fade) ** (y - 1);
+    const credit = y <= spreadYears && annualTaxCredit > 0 ? annualTaxCredit : 0;
+    v += (energy + credit) / (1 + VERDICT.discount) ** y;
+  }
   return v;
 }
 
@@ -1669,18 +1736,21 @@ export function lifetimeValue(saving, capex, years = VERDICT.years) {
  */
 export function batteryVerdict(raw, rows = sweepBattery(raw)) {
   const input = { ...DEFAULTS, ...raw };
+  const spreadYrs = resolveSpreadYears(input);
   let best = null;
   for (const r of rows) {
     if (!(r.kwh > 0)) continue;
-    const capex = netCapex({ ...input, battery_kwh: r.kwh }).batCapex;
-    const value = lifetimeValue(r.saving, capex);
+    const c = netCapex({ ...input, battery_kwh: r.kwh });
+    const capex = spreadYrs > 0 ? c.rawBat : c.batCapex;
+    const annualCredit = spreadYrs > 0 ? c.batSubsidy / spreadYrs : 0;
+    const value = lifetimeValue(r.saving, capex, VERDICT.years, annualCredit, spreadYrs);
     if (!best || (Number.isFinite(value) && (!Number.isFinite(best.expected) || value > best.expected))) {
-      best = { ...r, capex, expected: value };
+      best = { ...r, capex, annualCredit, expected: value };
     }
   }
   if (!best) return null;
-  const low = lifetimeValue(best.saving * (1 - VERDICT.swing), best.capex, VERDICT.cautiousYears);
-  const high = lifetimeValue(best.saving * (1 + VERDICT.swing), best.capex);
+  const low = lifetimeValue(best.saving * (1 - VERDICT.swing), best.capex, VERDICT.cautiousYears, best.annualCredit, spreadYrs);
+  const high = lifetimeValue(best.saving * (1 + VERDICT.swing), best.capex, VERDICT.years, best.annualCredit, spreadYrs);
   // no saving at all (or non-finite input) is a plain no, also when the battery itself costs nothing
   const answer = !Number.isFinite(best.saving) || !Number.isFinite(best.expected) || best.saving <= 0 || best.expected < 0
     ? "no"
@@ -1796,6 +1866,7 @@ export function projectLifetime(raw, result = null) {
   const input = { ...DEFAULTS, ...raw };
   const r = result || simulate(input);
   const years = Math.max(1, Math.min(30, Math.round(Number(input.projection_years) || 15)));
+  const spreadYrs = resolveSpreadYears(input);
   const infl = (Number(input.price_inflation_pct) || 0) / 100;
   const intr = Math.max(0, Number(input.interest_pct) || 0) / 100;
   const pvDeg = Math.max(0, Math.min(20, Number(input.pv_degradation_pct) || 0)) / 100;
@@ -1805,7 +1876,21 @@ export function projectLifetime(raw, result = null) {
   const invYear = Math.max(1, Math.min(30, Math.round(Number(input.inverter_replacement_year) || 12)));
   const opsInYear = (y) => (maint + (y === invYear ? invCost : 0)) / Math.pow(1 + intr, y);
 
-  const projectStream = (capex, savingY1, deg, applyOps = false) => {
+  const c = netCapex(input);
+  const subPct = Math.max(0, Math.min(100, Number(input.subsidy_pct) || 0)) / 100;
+  const v2hEnabled = !!input.v2h_enabled && Number(input.v2h_kwh) > 0;
+  const rawV2h = v2hEnabled ? Math.max(0, Number(input.v2h_cost) || 0) : 0;
+  const v2hSubsidy = rawV2h * subPct;
+
+  const pvUpfront = spreadYrs > 0 ? c.rawPv : r.pv.capex;
+  const v2hUpfront = spreadYrs > 0 ? rawV2h : r.v2h.capex;
+  const batUpfront = spreadYrs > 0 ? c.rawBat : r.battery.capex;
+  const pvTaxCredit = spreadYrs > 0 ? c.pvSubsidy : 0;
+  const v2hTaxCredit = spreadYrs > 0 ? v2hSubsidy : 0;
+  const batTaxCredit = spreadYrs > 0 ? c.batSubsidy : 0;
+
+  const projectStream = (capex, savingY1, deg, applyOps = false, taxCreditTotal = 0) => {
+    const annualTaxCredit = spreadYrs > 0 ? taxCreditTotal / spreadYrs : 0;
     const cumulative = [-capex];
     let cum = -capex;
     const active = capex > 0 || savingY1 > 0;
@@ -1813,7 +1898,8 @@ export function projectLifetime(raw, result = null) {
     for (let y = 1; y <= 40; y++) {
       const prev = cum;
       const gross = (savingY1 * Math.pow(1 - deg, y - 1) * Math.pow(1 + infl, y - 1)) / Math.pow(1 + intr, y);
-      const flow = gross - (applyOps && active ? opsInYear(y) : 0);
+      const credit = y <= spreadYrs && annualTaxCredit > 0 ? annualTaxCredit / Math.pow(1 + intr, y) : 0;
+      const flow = gross + credit - (applyOps && active ? opsInYear(y) : 0);
       cum += flow;
       if (y <= years) cumulative.push(cum);
       if (cum < 0) paybackYears = null;
@@ -1821,19 +1907,21 @@ export function projectLifetime(raw, result = null) {
         paybackYears = (y - 1) + (-prev) / flow;
       }
     }
-    return { capex, cumulative, netValue: cumulative[years], paybackYears };
+    return { capex, cumulative, netValue: cumulative[years], paybackYears, taxCreditTotal, annualTaxCredit, spreadYears: spreadYrs };
   };
 
   const hasStorage = input.battery_kwh > 0 || input.v2h_enabled;
   const pv = input.pv_existing
-    ? { capex: 0, cumulative: Array(years + 1).fill(0), netValue: 0, paybackYears: null }
-    : projectStream(r.pv.capex, r.pv.saving, pvDeg, !hasStorage);
-  const v2h = projectStream(r.v2h.capex, r.v2h.saving, batDeg, false);
-  const battery = projectStream(r.battery.capex, r.battery.saving, batDeg, Boolean(input.pv_existing));
+    ? { capex: 0, cumulative: Array(years + 1).fill(0), netValue: 0, paybackYears: null, taxCreditTotal: 0, annualTaxCredit: 0, spreadYears: spreadYrs }
+    : projectStream(pvUpfront, r.pv.saving, pvDeg, !hasStorage, pvTaxCredit);
+  const v2h = projectStream(v2hUpfront, r.v2h.saving, batDeg, false, v2hTaxCredit);
+  const battery = projectStream(batUpfront, r.battery.saving, batDeg, Boolean(input.pv_existing), batTaxCredit);
 
   // Combined new-investment stream sums separately degraded streams (excludes sunk solar when pv_existing is true)
   const pvNewSaving = input.pv_existing ? 0 : r.pv.saving;
-  const totalCapex = (input.pv_existing ? 0 : r.pv.capex) + r.v2h.capex + r.battery.capex;
+  const totalCapex = (input.pv_existing ? 0 : pvUpfront) + v2hUpfront + batUpfront;
+  const totalTaxCredit = (input.pv_existing ? 0 : pvTaxCredit) + v2hTaxCredit + batTaxCredit;
+  const totalAnnualTaxCredit = spreadYrs > 0 ? totalTaxCredit / spreadYrs : 0;
   const totalCum = [-totalCapex];
   let tCum = -totalCapex;
   const storSaving = r.v2h.saving + r.battery.saving;
@@ -1843,7 +1931,8 @@ export function projectLifetime(raw, result = null) {
     const prev = tCum;
     const fPv = pvNewSaving ? (pvNewSaving * Math.pow(1 - pvDeg, y - 1) * Math.pow(1 + infl, y - 1)) / Math.pow(1 + intr, y) : 0;
     const fBat = (storSaving * Math.pow(1 - batDeg, y - 1) * Math.pow(1 + infl, y - 1)) / Math.pow(1 + intr, y);
-    const flow = fPv + fBat - (totalActive ? opsInYear(y) : 0);
+    const credit = y <= spreadYrs && totalAnnualTaxCredit > 0 ? totalAnnualTaxCredit / Math.pow(1 + intr, y) : 0;
+    const flow = fPv + fBat + credit - (totalActive ? opsInYear(y) : 0);
     tCum += flow;
     if (y <= years) totalCum.push(tCum);
     if (tCum < 0) totalPb = null;
@@ -1853,12 +1942,21 @@ export function projectLifetime(raw, result = null) {
   }
   return {
     years,
+    spreadYears: spreadYrs,
     annualMaintenance: maint,
     inverterReplacementCost: invCost,
     inverterReplacementYear: invYear,
     pv,
     v2h,
     battery,
-    total: { capex: totalCapex, cumulative: totalCum, netValue: totalCum[years], paybackYears: totalPb },
+    total: {
+      capex: totalCapex,
+      cumulative: totalCum,
+      netValue: totalCum[years],
+      paybackYears: totalPb,
+      taxCreditTotal: totalTaxCredit,
+      annualTaxCredit: totalAnnualTaxCredit,
+      spreadYears: spreadYrs,
+    },
   };
 }

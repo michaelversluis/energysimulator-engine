@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { simulate, buildYear, dispatch, sweepBattery, dayView, monthlyPeaks, buildOutageMask, isV2hPluggedIn, resolveLocalTemp, dailyOutdoorTemp, heatPumpCop, dailySolarCloud, isDstDay, solarShape, tiltSeasonFactor, compareOptions, projectLifetime, BATTERY, CURRENCIES, TOU_PRESETS, DAYS, STEPS_PER_DAY } from "./engine.js";
+import { DEFAULTS, simulate, buildYear, dispatch, sweepBattery, dayView, monthlyPeaks, buildOutageMask, isV2hPluggedIn, resolveLocalTemp, dailyOutdoorTemp, heatPumpCop, dailySolarCloud, isDstDay, solarShape, tiltSeasonFactor, compareOptions, projectLifetime, BATTERY, CURRENCIES, TOU_PRESETS, DAYS, STEPS_PER_DAY } from "./engine.js";
 
 const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg}: ${a} vs ${b}`);
 
@@ -699,11 +699,12 @@ test("multi-window Time-of-Use (TOU) supports 3-tier asymmetric export, weekend 
   near(custP.exp[12 * 4], 0.08, 1e-9, "fallback base export minus feed_in_fee");
   near(custP.exp[18 * 4], 0.23, 1e-9, "peak export minus feed_in_fee");
   assert.ok(Object.keys(TOU_PRESETS).length >= 7, "at least 7 TOU presets exported");
-  // Italy F1/F2/F3 and France HC/HP presets
+  // Italy F1/F2/F3 (ARERA: Sat 07–23 is F2, Sun all day is F3) and France HC/HP presets
   const itP = stepPrices({ tariff: "tou", tou_schedule: "it_f123" });
   near(itP.imp[0 * 96 + 10 * 4], 0.31, 1e-9, "Italy Thu 10:00 F1 peak");
   near(itP.imp[0 * 96 + 20 * 4], 0.27, 1e-9, "Italy Thu 20:00 F2 mid");
-  near(itP.imp[2 * 96 + 12 * 4], 0.22, 1e-9, "Italy Sat 12:00 F3 weekend");
+  near(itP.imp[2 * 96 + 12 * 4], 0.27, 1e-9, "Italy Sat 12:00 F2 Saturday");
+  near(itP.imp[3 * 96 + 12 * 4], 0.23, 1e-9, "Italy Sun 12:00 F3 Sunday");
   const frP = stepPrices({ tariff: "tou", tou_schedule: "fr_hchp" });
   near(frP.imp[23 * 4], 0.20, 1e-9, "France 23:00 HC");
   near(frP.imp[14 * 4], 0.27, 1e-9, "France 14:00 HP");
@@ -986,4 +987,185 @@ test("Portugal tri-horária presets follow the ERSE daily cycle, before and afte
       assert.equal(steps.filter((x) => x === 0.13).length, 10 * 4, "10 h of off-peak");
     }
   }
+});
+
+test("TOU windows distinguish saturday vs sunday and Italy ARERA F1/F2/F3 follows real bands", () => {
+  const at = (p, day, hour) => p.imp[day * STEPS_PER_DAY + hour * 4];
+  const itP = stepPrices({ tariff: "tou", tou_schedule: "it_f123" });
+  // Day 0 = Thu (weekday), Day 4 = Mon (weekday), Day 2 = Sat, Day 3 = Sun
+  for (const wd of [0, 1, 4]) {
+    for (let h = 0; h < 24; h++) {
+      const exp = (h >= 8 && h < 19) ? 0.31 : ((h >= 7 && h < 8) || (h >= 19 && h < 23)) ? 0.27 : 0.23;
+      near(at(itP, wd, h), exp, 1e-9, `IT weekday d=${wd} h=${h}`);
+    }
+  }
+  for (let h = 0; h < 24; h++) {
+    const expSat = (h >= 7 && h < 23) ? 0.27 : 0.23;
+    near(at(itP, 2, h), expSat, 1e-9, `IT Saturday h=${h}`);
+    near(at(itP, 3, h), 0.23, 1e-9, `IT Sunday h=${h} all F3`);
+  }
+  near(itP.exp[2 * STEPS_PER_DAY + 12 * 4], 0.10, 1e-9, "IT export price on Saturday");
+
+  // Custom schedule combining weekend, saturday, sunday and seasons
+  const custom = stepPrices({
+    tariff: "tou",
+    import_price: 0.20,
+    export_price: 0.05,
+    tou_schedule: [
+      { from: 0, to: 24, import: 0.12, days: "weekend" },
+      { from: 8, to: 20, import: 0.25, days: "saturday" },
+      { from: 10, to: 14, import: 0.08, days: "sunday", season: "summer" },
+    ],
+  });
+  // Winter weekend (d=2 Sat, d=3 Sun)
+  near(at(custom, 0, 12), 0.20, 1e-9, "weekday keeps base price");
+  near(at(custom, 2, 3), 0.12, 1e-9, "Saturday 03:00 matches weekend rule");
+  near(at(custom, 2, 12), 0.25, 1e-9, "Saturday 12:00 matches saturday override");
+  near(at(custom, 3, 12), 0.12, 1e-9, "Winter Sunday 12:00 stays at weekend price");
+  // Summer Sunday (d=177 -> (177+3)%7 = 5 Sat, d=178 -> 6 Sun; verify day-of-week)
+  const summerSun = 178; // (178 + 3) % 7 === 6 (Sunday) and isDstDay(178) === true
+  assert.equal((summerSun + 3) % 7, 6);
+  assert.equal(isDstDay(summerSun, "north"), true);
+  near(at(custom, summerSun, 12), 0.08, 1e-9, "Summer Sunday 12:00 matches sunday+summer rule");
+  near(at(custom, summerSun - 1, 12), 0.25, 1e-9, "Summer Saturday 12:00 keeps saturday rule");
+
+  // Spain 2.0TD weekend rule still matches both Saturday and Sunday
+  const esP = stepPrices({ tariff: "tou", tou_schedule: "es_20td" });
+  near(at(esP, 2, 12), 0.11, 1e-9, "ES Saturday Valle");
+  near(at(esP, 3, 12), 0.11, 1e-9, "ES Sunday Valle");
+});
+
+test("subsidy_spread_years models multi-year tax deductions (Italian detrazione fiscale)", () => {
+  assert.equal(DEFAULTS.subsidy_spread_years, 0);
+  const baseCfg = {
+    consumption_kwh: 4500, pv_kwp: 6, yield_kwh_per_kwp: 1300, battery_kwh: 10,
+    import_price: 0.30, export_price: 0.10, pv_cost_per_kwp: 1200, battery_cost_per_kwh: 600,
+  };
+  const noSub = simulate(baseCfg);
+  const upfront50 = simulate({ ...baseCfg, subsidy_pct: 50, subsidy_spread_years: 0 });
+  const spread50 = simulate({ ...baseCfg, subsidy_pct: 50, subsidy_spread_years: 10 });
+
+  // Gross upfront outlay at Year 0 equals unreduced capex when spread over 10 years
+  near(spread50.pv.capex, noSub.pv.capex, 1e-9, "spread subsidy pays full PV capex upfront");
+  near(spread50.battery.capex, noSub.battery.capex, 1e-9, "spread subsidy pays full battery capex upfront");
+  near(upfront50.battery.capex, noSub.battery.capex * 0.5, 1e-9, "upfront subsidy still halves battery capex at Year 0");
+  // Same physics & annual energy savings
+  near(spread50.battery.saving, upfront50.battery.saving, 1e-9, "energy saving unchanged by subsidy timing");
+
+  // Piecewise simple payback: check exact formula for fast (<10 yr) and slow (>10 yr) cases
+  const rawBat = 6000, batSub = 3000, annualBatCredit = 300;
+  const expectedBatPb = (spread50.battery.saving + annualBatCredit) * 10 >= rawBat
+    ? rawBat / (spread50.battery.saving + annualBatCredit)
+    : 10 + (rawBat - 10 * (spread50.battery.saving + annualBatCredit)) / spread50.battery.saving;
+  near(spread50.battery.paybackYears, expectedBatPb, 1e-9, "battery piecewise simple payback exact");
+
+  // PV pays back well under 10 yr -> spreading 50% deduction lengthens simple payback vs upfront discount
+  assert.ok(spread50.pv.paybackYears < 10, "PV payback < 10 yr");
+  assert.ok(spread50.pv.paybackYears > upfront50.pv.paybackYears, "spread PV tax credit has longer simple payback than upfront discount");
+  const rawPv = 7200, annualPvCredit = 360;
+  near(spread50.pv.paybackYears, rawPv / (spread50.pv.saving + annualPvCredit), 1e-9, "PV fast-branch piecewise payback exact");
+
+  // Slow-branch (>10 yr) simple payback matches upfront simple payback when 0% discount
+  const slowCfg = { ...baseCfg, battery_kwh: 15, battery_cost_per_kwh: 900, import_price: 0.22, export_price: 0.12 };
+  const slowUp = simulate({ ...slowCfg, subsidy_pct: 50, subsidy_spread_years: 0 });
+  const slowSp = simulate({ ...slowCfg, subsidy_pct: 50, subsidy_spread_years: 10 });
+  assert.ok(slowUp.battery.paybackYears > 10, "slow case payback > 10 yr");
+  near(slowSp.battery.paybackYears, slowUp.battery.paybackYears, 1e-9, "slow-branch simple payback matches upfront after year 10");
+
+  // projectLifetime with 0% inflation/interest/degradation matches simple payback and Year-10 nominal parity
+  const zeroOpts = { price_inflation_pct: 0, interest_pct: 0, pv_degradation_pct: 0, battery_degradation_pct: 0, projection_years: 15 };
+  const lpUp0 = projectLifetime({ ...baseCfg, ...zeroOpts, subsidy_pct: 50, subsidy_spread_years: 0 });
+  const lpSp0 = projectLifetime({ ...baseCfg, ...zeroOpts, subsidy_pct: 50, subsidy_spread_years: 10 });
+  assert.equal(lpSp0.spreadYears, 10);
+  assert.equal(lpSp0.battery.spreadYears, 10);
+  near(lpSp0.battery.taxCreditTotal, 3000, 1e-9, "battery taxCreditTotal = €3,000");
+  near(lpSp0.battery.annualTaxCredit, 300, 1e-9, "battery annualTaxCredit = €300/yr");
+  near(lpSp0.total.taxCreditTotal, 6600, 1e-9, "total taxCreditTotal = €6,600");
+  near(lpSp0.total.annualTaxCredit, 660, 1e-9, "total annualTaxCredit = €660/yr");
+  near(lpSp0.battery.cumulative[0], -6000, 1e-9, "Year 0 starts at -rawBat");
+  near(lpSp0.total.cumulative[0], -13200, 1e-9, "Total Year 0 starts at -rawTotal");
+  assert.ok(lpSp0.total.cumulative[5] < lpUp0.total.cumulative[5] - 3000, "Year 5 trails upfront discount by uncollected tax credits");
+  near(lpSp0.total.cumulative[10], lpUp0.total.cumulative[10], 1e-6, "Year 10 reaches nominal parity at 0% discount");
+  near(lpSp0.total.netValue, lpUp0.total.netValue, 1e-6, "Year 15 netValue matches at 0% discount");
+  near(lpSp0.battery.paybackYears, spread50.battery.paybackYears, 1e-6, "projectLifetime 0%-rate payback matches simple payback");
+  near(lpSp0.total.paybackYears, spread50.battery.paybackTotalYears, 1e-6, "total 0%-rate payback matches simple total payback");
+
+  // With positive discount rate (4%), spread subsidy has strictly lower NPV by exact discounting difference
+  const lpUp4 = projectLifetime({ ...baseCfg, interest_pct: 4, subsidy_pct: 50, subsidy_spread_years: 0 });
+  const lpSp4 = projectLifetime({ ...baseCfg, interest_pct: 4, subsidy_pct: 50, subsidy_spread_years: 10 });
+  let pvCredits = 0;
+  for (let y = 1; y <= 10; y++) pvCredits += 300 / Math.pow(1.04, y);
+  near(lpUp4.battery.netValue - lpSp4.battery.netValue, 3000 - pvCredits, 1e-6, "discounted tax-credit NPV penalty exact");
+
+  // batteryVerdict incorporates discounted tax-credit installments when spread > 0
+  const vNone = batteryVerdict(baseCfg);
+  const vUp = batteryVerdict({ ...baseCfg, subsidy_pct: 50, subsidy_spread_years: 0 });
+  const vSp = batteryVerdict({ ...baseCfg, subsidy_pct: 50, subsidy_spread_years: 10 });
+  assert.ok(vSp.expected > vNone.expected + 1000, "10-yr 50% tax deduction strongly lifts lifetime verdict vs no subsidy");
+  assert.ok(vSp.expected < vUp.expected - 100, "10-yr 50% tax deduction has lower NPV than upfront 50% discount due to 2% discount");
+  near(lifetimeValue(500, 6000, 15, 300, 10), lifetimeValue(500, 6000, 15) + Array.from({ length: 10 }, (_, k) => 300 / 1.02 ** (k + 1)).reduce((a, b) => a + b, 0), 1e-9, "lifetimeValue adds discounted tax credits");
+
+  // Clamping (0..20) and pv_existing + flat subsidy_amount
+  const clamped = projectLifetime({ ...baseCfg, subsidy_pct: 50, subsidy_spread_years: 30 });
+  assert.equal(clamped.spreadYears, 20, "subsidy_spread_years clamps at 20");
+  const negClamped = projectLifetime({ ...baseCfg, subsidy_pct: 50, subsidy_spread_years: -5 });
+  assert.equal(negClamped.spreadYears, 0, "negative subsidy_spread_years clamps to 0");
+  assert.equal(negClamped.battery.taxCreditTotal, 0);
+  const pvEx = projectLifetime({ ...baseCfg, pv_existing: true, subsidy_amount: 1000, subsidy_spread_years: 10 });
+  near(pvEx.pv.taxCreditTotal, 0, 1e-9, "pv_existing gives 0 PV tax credit");
+  near(pvEx.battery.taxCreditTotal, 1000, 1e-9, "flat subsidy_amount applies to battery tax credit");
+  near(pvEx.total.annualTaxCredit, 100, 1e-9, "total annualTaxCredit = €100/yr");
+});
+
+test("grid_power_limit_kw enforces contracted meter limit and reports exceedance metrics", () => {
+  assert.equal(DEFAULTS.grid_power_limit_kw, 0);
+  const homeEv = {
+    consumption_kwh: 3500, pv_kwp: 6, yield_kwh_per_kwp: 1200, battery_kwh: 10,
+    ev_kwh: 2000, ev_charging: "evening", ev_power_kw: 3.7,
+    import_price: 0.30, export_price: 0.10,
+  };
+
+  // Disabled (0 kW): zero exceedances, still reports exact max peaks, zero dispatch change
+  const unlimited = simulate({ ...homeEv, grid_power_limit_kw: 0 });
+  assert.equal(unlimited.gridLimit.limitKw, 0);
+  assert.equal(unlimited.gridLimit.pvExceedSteps, 0);
+  assert.equal(unlimited.gridLimit.pvExceedHours, 0);
+  assert.equal(unlimited.gridLimit.batExceedSteps, 0);
+  assert.equal(unlimited.gridLimit.batExceedHours, 0);
+  assert.ok(unlimited.gridLimit.pvMaxPeakKw > 4, `EV spikes PV-only max peak >4 kW (got ${unlimited.gridLimit.pvMaxPeakKw.toFixed(2)})`);
+  assert.ok(unlimited.gridLimit.batMaxPeakKw > 0);
+
+  // Italian 3 kW contracted meter limit: battery automatically shaves peaks above 3 kW
+  const lim3 = simulate({ ...homeEv, grid_power_limit_kw: 3 });
+  assert.equal(lim3.gridLimit.limitKw, 3);
+  assert.ok(lim3.gridLimit.pvExceedSteps > 100, `PV-only exceeds 3 kW limit often (got ${lim3.gridLimit.pvExceedSteps} steps)`);
+  near(lim3.gridLimit.pvExceedHours, lim3.gridLimit.pvExceedSteps * 0.25, 1e-9, "pvExceedHours = steps * 0.25");
+  near(lim3.gridLimit.batExceedHours, lim3.gridLimit.batExceedSteps * 0.25, 1e-9, "batExceedHours = steps * 0.25");
+  assert.ok(lim3.gridLimit.batExceedSteps < lim3.gridLimit.pvExceedSteps * 0.2, `10 kWh battery cuts >80% of 3 kW exceedances (${lim3.gridLimit.batExceedSteps} vs ${lim3.gridLimit.pvExceedSteps})`);
+  assert.ok(lim3.gridLimit.batMaxPeakKw < lim3.gridLimit.pvMaxPeakKw, "battery lowers max 15-min peak");
+
+  // Dynamic night grid-charging respects 3 kW contracted meter limit (no 5 kW night spikes)
+  const spot = new Float64Array(8760);
+  for (let h = 0; h < 8760; h++) spot[h] = (h % 24 >= 1 && h % 24 <= 5) ? 0.04 : (h % 24 >= 17 && h % 24 <= 21) ? 0.34 : 0.14;
+  const dynNoLim = simulate({ consumption_kwh: 3500, pv_kwp: 0, battery_kwh: 10, tariff: "dynamic", spot_prices: spot, import_price: 0.30, export_price: 0.08 });
+  const dynLim3 = simulate({ consumption_kwh: 3500, pv_kwp: 0, battery_kwh: 10, tariff: "dynamic", spot_prices: spot, import_price: 0.30, export_price: 0.08, grid_power_limit_kw: 3 });
+  assert.ok(dynNoLim.gridLimit.batMaxPeakKw > 5, "uncapped 10 kWh dynamic night charging exceeds 5 kW");
+  assert.equal(dynLim3.gridLimit.batExceedSteps, 0, "3 kW grid limit keeps dynamic night charging completely within 3 kW");
+  assert.ok(dynLim3.gridLimit.batMaxPeakKw <= 3.001, `capped dynamic peak <= 3 kW (got ${dynLim3.gridLimit.batMaxPeakKw.toFixed(3)})`);
+
+  // Respects tighter of autoPeakCap (capacity tariff) and grid_power_limit_kw
+  const capCfg = { ...homeEv, capacity_tariff_per_kw_year: 50, capacity_min_kw: 4.0 };
+  const capOnly = simulate({ ...capCfg, grid_power_limit_kw: 0 });
+  const bothLoose = simulate({ ...capCfg, grid_power_limit_kw: 10 });
+  const bothTight = simulate({ ...capCfg, grid_power_limit_kw: 3 });
+  near(bothLoose.battery.avgMonthlyPeakKw, capOnly.battery.avgMonthlyPeakKw, 1e-9, "looser grid_power_limit_kw preserves tighter autoPeakCap");
+  assert.ok(bothTight.battery.avgMonthlyPeakKw < capOnly.battery.avgMonthlyPeakKw - 0.3, "tighter grid_power_limit_kw overrides looser autoPeakCap");
+  const capOnlyOver3 = capOnly.series.pvBat.importSeries.filter((x) => x * 4 > 3 + 1e-6).length;
+  assert.ok(bothTight.gridLimit.batExceedSteps < capOnlyOver3 * 0.2, "tighter 3 kW limit cuts >80% of >3 kW steps vs capacity-tariff-only");
+
+  // Clamping (0..100) and V2H peak shaving under grid_power_limit_kw
+  const clamped = simulate({ ...homeEv, grid_power_limit_kw: 150 });
+  assert.equal(clamped.gridLimit.limitKw, 100, "grid_power_limit_kw clamps at 100 kW");
+  const v2hLim = simulate({ ...homeEv, battery_kwh: 0, v2h_enabled: true, v2h_kwh: 20, v2h_schedule: "home", grid_power_limit_kw: 3 });
+  assert.ok(v2hLim.gridLimit.batExceedSteps < v2hLim.gridLimit.pvExceedSteps, "V2H shaves peaks under grid_power_limit_kw");
 });
