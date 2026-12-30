@@ -698,5 +698,58 @@ test("multi-window Time-of-Use (TOU) supports 3-tier asymmetric export, weekend 
   near(custP.imp[12 * 4], 0.30, 1e-9, "fallback base import 12:00");
   near(custP.exp[12 * 4], 0.08, 1e-9, "fallback base export minus feed_in_fee");
   near(custP.exp[18 * 4], 0.23, 1e-9, "peak export minus feed_in_fee");
-  assert.ok(Object.keys(TOU_PRESETS).length >= 5, "at least 5 TOU presets exported");
+  assert.ok(Object.keys(TOU_PRESETS).length >= 7, "at least 7 TOU presets exported");
+  // Italy F1/F2/F3 and France HC/HP presets
+  const itP = stepPrices({ tariff: "tou", tou_schedule: "it_f123" });
+  near(itP.imp[0 * 96 + 10 * 4], 0.31, 1e-9, "Italy Thu 10:00 F1 peak");
+  near(itP.imp[0 * 96 + 20 * 4], 0.27, 1e-9, "Italy Thu 20:00 F2 mid");
+  near(itP.imp[2 * 96 + 12 * 4], 0.22, 1e-9, "Italy Sat 12:00 F3 weekend");
+  const frP = stepPrices({ tariff: "tou", tou_schedule: "fr_hchp" });
+  near(frP.imp[23 * 4], 0.20, 1e-9, "France 23:00 HC");
+  near(frP.imp[14 * 4], 0.27, 1e-9, "France 14:00 HP");
+});
+
+test("battery_max_kw caps charge/discharge power (e.g. 0.8 kW plug-in battery)", () => {
+  const cfg = { consumption_kwh: 5500, pv_kwp: 6, ev_kwh: 2000, ev_charging: "evening", battery_kwh: 5, import_price: 0.32, export_price: 0.05 };
+  const auto25 = simulate(cfg); // default 0.5C = 2.5 kW
+  const plugin08 = simulate({ ...cfg, battery_max_kw: 0.8 });
+  assert.ok(plugin08.battery.shifted < auto25.battery.shifted, "0.8 kW plug-in battery shifts less energy than 2.5 kW inverter");
+  assert.ok(plugin08.battery.saving < auto25.battery.saving, "0.8 kW plug-in battery earns less than unrestricted 2.5 kW");
+  assert.ok(plugin08.battery.saving > 0, "0.8 kW plug-in battery still delivers positive savings");
+  // Verify no 15-min step discharges more than 0.8 kW * 0.25 h = 0.20 kWh
+  const soc = plugin08.series.pvBat.socSeries;
+  const maxDrop = (0.8 * 0.25) / Math.sqrt(0.9) / 5 + 1e-5;
+  for (let i = 1; i < soc.length; i++) {
+    assert.ok(soc[i - 1] - soc[i] <= maxDrop, `step ${i} drop ${soc[i - 1] - soc[i]} exceeded 0.8 kW cap`);
+  }
+});
+
+test("curtail_negative and max_export_kw clip unwanted export while letting battery absorb surplus first", () => {
+  // Synthetic 8760 hourly prices with deep negative midday prices in summer
+  const spot = new Float64Array(8760);
+  for (let h = 0; h < 8760; h++) {
+    const hr = h % 24;
+    spot[h] = (hr >= 11 && hr <= 15) ? -0.18 : (hr >= 18 && hr <= 21) ? 0.22 : 0.08;
+  }
+  const baseCfg = { consumption_kwh: 3500, pv_kwp: 6, battery_kwh: 5, tariff: "dynamic", spot_prices: spot, import_price: 0.28, export_price: 0.06 };
+  const noCurt = simulate(baseCfg);
+  const withCurt = simulate({ ...baseCfg, curtail_negative: true });
+  assert.equal(noCurt.pv.curtailed, 0, "default does not curtail");
+  assert.ok(withCurt.pv.curtailed > 500, "curtail_negative clips negative-price solar export on PV-only");
+  assert.ok(withCurt.pv.cost < noCurt.pv.cost, "curtailing negative-price export lowers the bill");
+  assert.ok(withCurt.battery.curtailed < withCurt.pv.curtailed, "battery absorbs surplus solar before curtailment");
+
+  // Hard export cap (e.g. 2 kW export limit on 8 kWp roof)
+  const capCfg = { consumption_kwh: 3500, pv_kwp: 8, battery_kwh: 10, import_price: 0.30, export_price: 0.08, max_export_kw: 2 };
+  const capped = simulate(capCfg);
+  assert.ok(capped.pv.curtailed > 500, "2 kW export limit curtails midday peak solar on PV-only");
+  assert.ok(capped.battery.curtailed < capped.pv.curtailed, "battery captures clipped surplus before export cap");
+  const maxStepExp = Math.max(...capped.series.pvBat.exportSeries);
+  assert.ok(maxStepExp <= 2 * 0.25 + 1e-9, `export step ${maxStepExp} respected 2 kW cap`);
+
+  // Zero-export mode (max_export_kw: 0)
+  const zeroExp = simulate({ consumption_kwh: 3500, pv_kwp: 5, battery_kwh: 5, max_export_kw: 0 });
+  near(zeroExp.pv.exported, 0, 1e-9, "zero-export PV exports 0 kWh");
+  near(zeroExp.battery.exported, 0, 1e-9, "zero-export battery exports 0 kWh");
+  assert.ok(zeroExp.pv.curtailed > 1000, "zero-export records curtailed surplus");
 });

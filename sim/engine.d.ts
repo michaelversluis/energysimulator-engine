@@ -5,7 +5,7 @@ export const GRID_CHARGE_MARGIN: number;
 export type ProfileName = "home" | "home_wfh" | "business";
 export type NetMeteringMode = "none" | "annual";
 export type TariffMode = "flat" | "daynight" | "tou" | "dynamic";
-export type TouPresetName = "uk_octopus_flux" | "uk_octopus_go" | "es_20td" | "us_ca_nem3" | "pt_trihoraria";
+export type TouPresetName = "uk_octopus_flux" | "uk_octopus_go" | "es_20td" | "us_ca_nem3" | "pt_trihoraria" | "it_f123" | "fr_hchp";
 
 export interface TouWindow {
   from: number;
@@ -74,6 +74,9 @@ export interface SimulationInput {
   solar_weather?: boolean;
   dst?: boolean;
   battery_kwh?: number;
+  battery_max_kw?: number;
+  curtail_negative?: boolean;
+  max_export_kw?: number | null;
   import_price?: number;
   export_price?: number;
   feed_in_fee?: number;
@@ -141,6 +144,9 @@ export interface ResolvedSimulationInput {
   solar_weather: boolean;
   dst: boolean;
   battery_kwh: number;
+  battery_max_kw: number;
+  curtail_negative: boolean;
+  max_export_kw: number | null;
   import_price: number;
   export_price: number;
   feed_in_fee: number;
@@ -236,6 +242,7 @@ export interface DispatchResult {
   solarDischarged: number;
   exported: number;
   imported: number;
+  curtailed: number;
   gridCharged: number;
   gridExported: number;
   gridToGridExport: number;
@@ -269,6 +276,7 @@ export interface SimulationResult {
     selfConsumed: number;
     exported: number;
     imported: number;
+    curtailed: number;
     avgMonthlyPeakKw: number;
     billedPeakKw: number;
     capacityCost: number;
@@ -307,6 +315,7 @@ export interface SimulationResult {
     peakShavingSaving: number;
     exported: number;
     imported: number;
+    curtailed: number;
     cycles: number;
     selfConsumptionPct: number;
     selfSufficiencyPct: number;
@@ -369,6 +378,10 @@ export interface DispatchOptions {
   v2hKwh?: number;
   v2hPowerKw?: number;
   v2hSchedule?: V2hSchedule;
+  batteryMaxKw?: number;
+  curtailNegative?: boolean;
+  maxExportKw?: number | null;
+  flatNetExport?: number | null;
 }
 
 export interface LifetimeStream {

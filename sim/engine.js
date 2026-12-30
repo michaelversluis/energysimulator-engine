@@ -34,6 +34,9 @@ export const DEFAULTS = {
   solar_weather: true, // realistic deterministic cloudiness on solar (false = smooth clear-sky)
   dst: true, // shift solar noon by +1 h in summer (Daylight Saving Time)
   battery_kwh: 0,
+  battery_max_kw: 0, // optional max battery charge/discharge power in kW (0 = auto 0.5C; e.g. 0.8 for an 800 W plug-in battery)
+  curtail_negative: false, // curtail solar surplus to 0 kW during steps with negative effective export price
+  max_export_kw: null, // optional grid export limit in kW (null = unlimited, 0 = zero-export, e.g. 5 for 5 kW cap)
   import_price: 0.3,
   export_price: 0.08,
   feed_in_fee: 0, // per-kWh export fee (e.g. NL terugleverkosten), deducted on every exported kWh
@@ -209,6 +212,22 @@ export const TOU_PRESETS = {
       { from: 22, to: 8, import: 0.13, export: 0.06, days: "all" },
       { from: 9, to: 12, import: 0.31, export: 0.06, days: "weekday" },
       { from: 18, to: 21, import: 0.31, export: 0.06, days: "weekday" },
+    ],
+  },
+  it_f123: {
+    label: "Italy F1 / F2 / F3 (ARERA)",
+    country: "IT", currency: "€", import_price: 0.27, export_price: 0.10,
+    windows: [
+      { from: 8, to: 19, import: 0.31, export: 0.10, days: "weekday" },
+      { from: 23, to: 7, import: 0.22, export: 0.10, days: "all" },
+      { from: 0, to: 24, import: 0.22, export: 0.10, days: "weekend" },
+    ],
+  },
+  fr_hchp: {
+    label: "France Heures Creuses / Pleines",
+    country: "FR", currency: "€", import_price: 0.27, export_price: 0.13,
+    windows: [
+      { from: 22, to: 6, import: 0.20, export: 0.13, days: "all" },
     ],
   },
 };
@@ -845,7 +864,13 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
   const n = load.length;
   const cap = batteryKwh;
   const minSoc = (BATTERY.minSocPct / 100) * cap;
-  const maxEnergyPerStep = cap * BATTERY.powerFactorC * STEP_H;
+  const customBatKw = opts && Number(opts.batteryMaxKw) > 0 ? Math.min(50, Number(opts.batteryMaxKw)) : 0;
+  const maxEnergyPerStep = cap > 0 ? (customBatKw > 0 ? customBatKw : cap * BATTERY.powerFactorC) * STEP_H : 0;
+  const curtailNeg = !!(opts && opts.curtailNegative);
+  const flatNetExport = opts && opts.flatNetExport != null && Number.isFinite(Number(opts.flatNetExport)) ? Number(opts.flatNetExport) : null;
+  const maxExportStep = opts && opts.maxExportKw != null && opts.maxExportKw !== "" && Number.isFinite(Number(opts.maxExportKw)) && Number(opts.maxExportKw) >= 0
+    ? Number(opts.maxExportKw) * STEP_H
+    : Infinity;
   const eff = Math.sqrt(BATTERY.roundTrip);
   const v2hCap = opts && opts.v2hKwh > 0 ? Number(opts.v2hKwh) : 0;
   const v2hMaxStep = v2hCap > 0 ? Math.max(1.4, Math.min(22, Number(opts.v2hPowerKw) || 7.4)) * STEP_H : 0;
@@ -869,7 +894,7 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
 
   let soc = peakLimitStep > 0 && cap > 0 ? fullPeakReserveSoc : minSoc, solarSoc = 0;
   let v2hSoc = 0, v2hSolarSoc = 0;
-  let produced = 0, consumed = 0, direct = 0, charged = 0, discharged = 0, solarDischarged = 0, exported = 0, imported = 0;
+  let produced = 0, consumed = 0, direct = 0, charged = 0, discharged = 0, solarDischarged = 0, exported = 0, imported = 0, curtailed = 0;
   let gridCharged = 0, gridExported = 0, gridToGridExport = 0, solarToGridExport = 0;
   let v2hCharged = 0, v2hDischarged = 0, v2hSolarDischarged = 0, v2hGridCharged = 0;
   // Time-varying prices: per day a cheap and an expensive threshold. In cheap steps the
@@ -1107,7 +1132,8 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
         const canSellGrid = gridSoc > 1e-9 && (prices.exp[i] + taxRefund) * BATTERY.roundTrip - dayMinImp > margin;
         const canSellSolar = solarSoc > 1e-9 && prices.exp[i] * BATTERY.roundTrip - Math.max(0, dayMinExp) > margin;
         const sellableSoc = (canSellGrid ? gridSoc : 0) + (canSellSolar ? solarSoc : 0);
-        const takeSoc = Math.min(spareSoc, sellableSoc, remPower / eff);
+        const exportRoom = maxExportStep < Infinity ? Math.max(0, maxExportStep - surplus) : Infinity;
+        const takeSoc = Math.min(spareSoc, sellableSoc, remPower / eff, exportRoom / eff);
         if (takeSoc > 1e-9) {
           const fromGridSoc = canSellGrid ? Math.min(takeSoc, gridSoc) : 0;
           const fromSolarSoc = Math.max(0, takeSoc - fromGridSoc);
@@ -1122,6 +1148,16 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
         }
       }
     }
+    if (surplus > 0) {
+      const stepExp = prices ? prices.exp[i] : flatNetExport;
+      if (curtailNeg && stepExp !== null && stepExp < 0) {
+        curtailed += surplus;
+        surplus = 0;
+      } else if (surplus > maxExportStep) {
+        curtailed += surplus - maxExportStep;
+        surplus = maxExportStep;
+      }
+    }
     exported += surplus;
     imported += deficit;
     importSeries[i] = deficit;
@@ -1130,7 +1166,7 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
   }
   if (cap > 0) cycles = discharged / (cap * (1 - BATTERY.minSocPct / 100));
 
-  return { produced, consumed, direct, charged, discharged, solarDischarged, exported, imported, gridCharged, gridExported, gridToGridExport, solarToGridExport, v2hCharged, v2hDischarged, v2hSolarDischarged, v2hGridCharged, cycles, importSeries, exportSeries, socSeries };
+  return { produced, consumed, direct, charged, discharged, solarDischarged, exported, imported, curtailed, gridCharged, gridExported, gridToGridExport, solarToGridExport, v2hCharged, v2hDischarged, v2hSolarDischarged, v2hGridCharged, cycles, importSeries, exportSeries, socSeries };
 }
 
 function costOfSeries(r, prices, taxRefund = 0) {
@@ -1193,9 +1229,16 @@ export function simulate(raw) {
   const v2hKwh = v2hEnabled ? Math.max(0, Number(input.v2h_kwh) || 0) : 0;
   const v2hPowerKw = Math.max(1.4, Math.min(22, Number(input.v2h_power_kw) || 7.4));
   const v2hSchedule = input.v2h_schedule || "workdays";
+  const batteryMaxKw = Number(input.battery_max_kw) > 0 ? Math.min(50, Number(input.battery_max_kw)) : 0;
+  const curtailNeg = !!input.curtail_negative && (!!prices || input.net_metering !== "annual");
+  const maxExportKw = input.max_export_kw != null && input.max_export_kw !== "" && Number.isFinite(Number(input.max_export_kw)) && Number(input.max_export_kw) >= 0
+    ? Number(input.max_export_kw)
+    : null;
+  const flatNetExport = (Number(input.export_price) || 0) - Math.max(0, Number(input.feed_in_fee) || 0);
+  const gridLimitOpts = (curtailNeg || maxExportKw !== null) ? { curtailNegative: curtailNeg, maxExportKw, flatNetExport } : null;
 
-  const base = dispatch(load, zeroSun, 0, prices);
-  const pvOnly = dispatch(load, sun, 0, prices);
+  const base = dispatch(load, zeroSun, 0, prices, measuredSun ? gridLimitOpts : null);
+  const pvOnly = dispatch(load, sun, 0, prices, gridLimitOpts);
 
   const basePeaks = monthlyPeaks(base.importSeries, minPeakKw);
   const pvPeaks = monthlyPeaks(pvOnly.importSeries, minPeakKw);
@@ -1203,7 +1246,8 @@ export function simulate(raw) {
   const resolvePeakTarget = (batKwh, carKwh) => {
     if (customPeakKw > 0) return customPeakKw;
     if (!(capRate > 0)) return 0;
-    const storPower = batKwh * BATTERY.powerFactorC + (carKwh > 0 ? v2hPowerKw : 0);
+    const batPower = batKwh > 0 ? (batteryMaxKw > 0 ? batteryMaxKw : batKwh * BATTERY.powerFactorC) : 0;
+    const storPower = batPower + (carKwh > 0 ? v2hPowerKw : 0);
     const storUsable = batKwh * (1 - BATTERY.minSocPct / 100) + carKwh;
     // Sustainable peak shave over a multi-hour evening/EV peak (power AND energy limited).
     const shaveKw = Math.min(storPower * 0.85, (storUsable * Math.sqrt(BATTERY.roundTrip)) / 5.0);
@@ -1212,7 +1256,7 @@ export function simulate(raw) {
 
   const makeOpts = (batKwh, carKwh) => {
     const peakTargetKw = resolvePeakTarget(batKwh, carKwh);
-    const hasCustom = !!(prices || peakTargetKw > 0 || carKwh > 0);
+    const hasCustom = !!(prices || peakTargetKw > 0 || carKwh > 0 || (batKwh > 0 && batteryMaxKw > 0) || curtailNeg || maxExportKw !== null);
     if (!hasCustom) return null;
     const excessKw = peakTargetKw > 0 ? Math.max(0, pvPeaks.avgPeakKw - peakTargetKw) : 0;
     return {
@@ -1225,6 +1269,10 @@ export function simulate(raw) {
       v2hKwh: carKwh,
       v2hPowerKw,
       v2hSchedule,
+      batteryMaxKw,
+      curtailNegative: curtailNeg,
+      maxExportKw,
+      flatNetExport,
     };
   };
 
@@ -1290,6 +1338,7 @@ export function simulate(raw) {
       selfConsumed: pvOnly.direct,
       exported: pvOnly.exported,
       imported: pvOnly.imported,
+      curtailed: pvOnly.curtailed,
       avgMonthlyPeakKw: pvPeaks.avgPeakKw,
       billedPeakKw: pvPeaks.avgBilledKw,
       capacityCost: pvCapCost,
@@ -1328,6 +1377,7 @@ export function simulate(raw) {
       peakShavingSaving: (v2hEnabled ? v2hCapCost : pvCapCost) - batCapCost,
       exported: pvBat.exported,
       imported: pvBat.imported,
+      curtailed: pvBat.curtailed,
       cycles: Math.round(pvBat.cycles),
       selfConsumptionPct: pct(solarSelfUsedPreLoss, pvBat.produced),
       selfSufficiencyPct: pct(pvBat.direct + totalSolarDischarged, pvBat.consumed),
