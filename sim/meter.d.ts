@@ -61,12 +61,22 @@ export type ImportedMeter = YearLoad & {
   columns: ParsedCsv["columns"];
   warnings: string[];
   readings: number;
+  fileCount: number;
+  duplicatesSkipped: number;
   format?: "fluvius" | "nem12" | "greenbutton" | "e-distribuzione" | "wide-daily";
   export?: Float64Array;
   exportKwhYear?: number;
 };
 
+export const METER_LIMITS: Readonly<{
+  maxFiles: number;
+  maxFileBytes: number;
+  maxTotalBytes: number;
+}>;
+
+export function validateMeterFiles<T extends { name?: string; size?: number }>(files: ArrayLike<T>): T[];
 export function parseStamp(s: string, options?: ParseStampOptions): number;
 export function parseCsv(text: string): ParsedCsv;
 export function toYear(readings: MeterReading[], options?: ToYearOptions): YearLoad;
 export function importMeterCsv(text: string, options?: ImportMeterOptions): ImportedMeter;
+export function importMeterCsvs(texts: string | string[], options?: ImportMeterOptions): ImportedMeter;

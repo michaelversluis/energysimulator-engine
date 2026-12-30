@@ -546,8 +546,50 @@ function parseWideDaily(rows, delimiter) {
  * NEM12 (AU), Green Button XML (US/CA) & Octopus (UK/EU).
  * Returns { readings: [{t, kwh, exp?, dt}], interval (min), columns, warnings, format? }.
  */
+/** Defensive resource limits for client-side multi-file smart-meter imports (anti-DoS / browser safety). */
+export const METER_LIMITS = Object.freeze({
+  maxFiles: 15,
+  maxFileBytes: 10 * 1024 * 1024,
+  maxTotalBytes: 25 * 1024 * 1024,
+});
+
+const ALLOWED_EXT_RE = /\.(csv|txt|xml)$/i;
+
+/**
+ * Validate browser File metadata (name, size, count) before reading file contents into memory.
+ * Throws a clear Error when limits or allowed plain-text extensions are violated.
+ */
+export function validateMeterFiles(files) {
+  const list = Array.from(files || []);
+  if (!list.length) throw new Error("No meter files selected.");
+  if (list.length > METER_LIMITS.maxFiles) {
+    throw new Error(`Too many files selected (maximum ${METER_LIMITS.maxFiles} files at once).`);
+  }
+  let total = 0;
+  for (const f of list) {
+    const name = String(f && f.name != null ? f.name : "");
+    const size = Number(f && f.size != null ? f.size : 0);
+    if (name && !ALLOWED_EXT_RE.test(name)) {
+      throw new Error(`Unsupported file type (${name}). Only .csv, .txt or .xml meter exports are allowed.`);
+    }
+    if (size > METER_LIMITS.maxFileBytes) {
+      throw new Error(`File ${name || "(unnamed)"} exceeds the ${Math.round(METER_LIMITS.maxFileBytes / (1024 * 1024))} MB per-file limit.`);
+    }
+    total += Math.max(0, size);
+    if (total > METER_LIMITS.maxTotalBytes) {
+      throw new Error(`Combined file size exceeds the ${Math.round(METER_LIMITS.maxTotalBytes / (1024 * 1024))} MB limit.`);
+    }
+  }
+  return list;
+}
+
 export function parseCsv(text) {
-  const trimmed = String(text || "").replace(/^\uFEFF/, "").trim();
+  if (typeof text !== "string" || !text.trim()) throw new Error("The file is empty.");
+  if (text.length > 40_000_000) throw new Error("The file exceeds the maximum supported text size.");
+  if (text.slice(0, 8192).includes("\u0000")) {
+    throw new Error("Binary file detected; expected a plain-text CSV or XML meter export.");
+  }
+  const trimmed = text.replace(/^\uFEFF/, "").trim();
   if (/^<\?xml\b|^<feed\b/i.test(trimmed) || /<(?:[\w-]+:)?IntervalReading\b/i.test(trimmed)) {
     return parseGreenButtonXml(trimmed);
   }
@@ -799,7 +841,93 @@ export function importMeterCsv(text, options = {}) {
   }
   return {
     ...year, interval: parsed.interval, peaksFlattened, flattenedReadings, columns: parsed.columns, warnings, readings: parsed.readings.length,
+    fileCount: 1, duplicatesSkipped: 0,
     ...(parsed.format ? { format: parsed.format } : {}),
+    ...(exportYear ? { export: exportYear.load, exportKwhYear: exportYear.kwhYear } : {}),
+  };
+}
+
+/**
+ * Safely parse and merge multiple monthly/partial meter CSV or XML exports (e.g. 12 monthly
+ * Italian e-distribuzione files) into one chronological year series, deduplicating overlapping
+ * timestamps and enforcing defensive count/size/binary guards.
+ */
+export function importMeterCsvs(texts, options = {}) {
+  const list = Array.isArray(texts) ? texts : [texts];
+  if (!list.length) throw new Error("No meter files provided.");
+  if (list.length > METER_LIMITS.maxFiles) {
+    throw new Error(`Too many files selected (maximum ${METER_LIMITS.maxFiles} files at once).`);
+  }
+  let totalChars = 0;
+  for (const item of list) {
+    if (typeof item !== "string") throw new Error("Each meter file must be plain text.");
+    totalChars += item.length;
+    if (totalChars > METER_LIMITS.maxTotalBytes) {
+      throw new Error(`Combined file size exceeds the ${Math.round(METER_LIMITS.maxTotalBytes / (1024 * 1024))} MB limit.`);
+    }
+  }
+  if (list.length === 1) return importMeterCsv(list[0], options);
+
+  const parsedFiles = list.map((txt) => parseCsv(txt));
+  const byTime = new Map();
+  let duplicatesSkipped = 0;
+  let hasExport = false;
+  const warningSet = new Set();
+  const formats = new Set();
+  const intervals = [];
+
+  for (const p of parsedFiles) {
+    if (p.hasExport) hasExport = true;
+    if (p.format) formats.add(p.format);
+    if (p.interval) intervals.push(p.interval);
+    for (const w of p.warnings || []) warningSet.add(w);
+    for (const r of p.readings) {
+      const prev = byTime.get(r.t);
+      if (!prev) {
+        byTime.set(r.t, { t: r.t, kwh: r.kwh, dt: r.dt, ...(r.exp != null ? { exp: r.exp } : {}) });
+      } else {
+        duplicatesSkipped++;
+        // Merge complementary channels (e.g. separate import + export files) without double-counting identical timestamps.
+        if (prev.kwh === 0 && r.kwh > 0) prev.kwh = r.kwh;
+        if ((prev.exp == null || prev.exp === 0) && r.exp != null && r.exp > 0) prev.exp = r.exp;
+        if (r.dt < prev.dt) prev.dt = r.dt;
+      }
+    }
+  }
+
+  const readings = Array.from(byTime.values()).sort((a, b) => a.t - b.t);
+  if (!readings.length) throw new Error("No valid meter readings found across the selected files.");
+
+  intervals.sort((a, b) => a - b);
+  const interval = intervals.length ? intervals[Math.floor(intervals.length / 2)] : 15;
+  const year = toYear(readings);
+  const warnings = Array.from(warningSet);
+  const flattenedReadings = readings.reduce((n, r) => n + (Math.round(r.dt / 15) > 1 ? 1 : 0), 0);
+  const peaksFlattened = interval > 15 || flattenedReadings > 0;
+  if (peaksFlattened && Number(options && options.capacityTariff) > 0) {
+    if (interval > 15) {
+      warnings.push(`Data is at ${interval}-minute intervals (split evenly into 15-minute steps). True 15-minute kW peaks and your capacity tariff will be underestimated; export 15-minute readings for an accurate peak calculation.`);
+    } else {
+      warnings.push(`Found ${flattenedReadings} reading(s) spanning more than 15 minutes (split evenly across 15-minute steps). Any kW peak inside those gaps may be underestimated for the capacity tariff.`);
+    }
+  }
+  let exportYear = null;
+  if (hasExport) {
+    if (year.mode === "full") exportYear = toYear(readings, { key: "exp", fillFrom: year.fillFrom });
+    else warnings.push("Export to the grid needs a full year of data; with a shorter file only your consumption from the grid is used.");
+  }
+  const format = formats.size === 1 ? Array.from(formats)[0] : undefined;
+  return {
+    ...year,
+    interval,
+    peaksFlattened,
+    flattenedReadings,
+    columns: parsedFiles[0].columns,
+    warnings,
+    readings: readings.length,
+    fileCount: list.length,
+    duplicatesSkipped,
+    ...(format ? { format } : {}),
     ...(exportYear ? { export: exportYear.load, exportKwhYear: exportYear.kwhYear } : {}),
   };
 }

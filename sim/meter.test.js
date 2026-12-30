@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseStamp, parseCsv, toYear, importMeterCsv } from "./meter.js";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseStamp, parseCsv, toYear, importMeterCsv, importMeterCsvs, validateMeterFiles, METER_LIMITS } from "./meter.js";
 import { simulate } from "./engine.js";
 
 const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg}: ${a} vs ${b}`);
@@ -503,4 +506,63 @@ test("wide daily matrix 24-column hourly CSV and short 7-day 96-column CSV parse
   assert.equal(mQ.peaksFlattened, false);
   assert.equal(mQ.mode, "shape");
   assert.equal(mQ.readings, 672);
+});
+
+test("real Italian e-distribuzione 2025 sample CSV parses exact 3,132.95 kWh and merges 12 monthly files cleanly", () => {
+  const samplePath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../samples/e-distribuzione-2025-sample.csv");
+  const fullCsv = fs.readFileSync(samplePath, "utf8");
+
+  // 1. Full 365-day file (exact e-distribuzione format: unquoted header, quoted rows, trailing ';', DST zeros)
+  const full = importMeterCsv(fullCsv);
+  assert.equal(full.format, "e-distribuzione");
+  assert.equal(full.interval, 15);
+  assert.equal(full.peaksFlattened, false);
+  assert.equal(full.mode, "full");
+  assert.equal(full.days, 365);
+  assert.equal(full.warnings.length, 0);
+  near(full.kwhYear, 3132.95, 0.02, "exact e-distribuzione sample annual kWh");
+
+  // 2. Split into 12 separate monthly CSVs (as e-distribuzione exports them) + duplicate overlap day between Jan & Feb
+  const lines = fullCsv.trim().split(/\r?\n/);
+  const hdr = lines[0];
+  const byMonth = new Map();
+  for (const ln of lines.slice(1)) {
+    const m = /^"?\d{2}\/(\d{2})\/\d{4}"?/.exec(ln);
+    assert.ok(m, `valid date line: ${ln.slice(0, 20)}`);
+    const mm = m[1];
+    if (!byMonth.has(mm)) byMonth.set(mm, [hdr]);
+    byMonth.get(mm).push(ln);
+  }
+  assert.equal(byMonth.size, 12);
+  // Deliberately copy last day of Jan into Feb to test safe deduplication without double-counting
+  const janLastDay = byMonth.get("01")[byMonth.get("01").length - 1];
+  byMonth.get("02").splice(1, 0, janLastDay);
+
+  // Pass files out of order (Dec -> Jan) to verify chronological sorting
+  const monthlyTexts = Array.from(byMonth.entries()).sort((a, b) => b[0].localeCompare(a[0])).map(([, rows]) => rows.join("\n"));
+  const merged = importMeterCsvs(monthlyTexts);
+  assert.equal(merged.fileCount, 12);
+  assert.equal(merged.format, "e-distribuzione");
+  assert.equal(merged.mode, "full");
+  assert.equal(merged.days, 365);
+  assert.equal(merged.duplicatesSkipped, 96, "96 quarter-hour slots of overlapping day deduplicated");
+  assert.equal(merged.warnings.length, 0);
+  near(merged.kwhYear, full.kwhYear, 1e-6, "12 merged monthly files match full-year file identically");
+});
+
+test("multi-file security guards enforce file count, size, extension and binary checks", () => {
+  assert.throws(() => validateMeterFiles([]), /No meter files/);
+  const tooMany = Array.from({ length: METER_LIMITS.maxFiles + 1 }, (_, i) => ({ name: `m${i}.csv`, size: 100 }));
+  assert.throws(() => validateMeterFiles(tooMany), /Too many files/);
+  assert.throws(() => validateMeterFiles([{ name: "invoice.pdf", size: 1000 }]), /Unsupported file type/);
+  assert.throws(() => validateMeterFiles([{ name: "evil.exe", size: 1000 }]), /Unsupported file type/);
+  assert.throws(() => validateMeterFiles([{ name: "huge.csv", size: METER_LIMITS.maxFileBytes + 1 }]), /per-file limit/);
+  const tooBigTotal = Array.from({ length: 4 }, (_, i) => ({ name: `m${i}.csv`, size: 7 * 1024 * 1024 }));
+  assert.throws(() => validateMeterFiles(tooBigTotal), /Combined file size/);
+  assert.equal(validateMeterFiles([{ name: "gen.csv", size: 5000 }, { name: "feb.XML", size: 5000 }]).length, 2);
+
+  // Binary/NUL byte rejection inside parseCsv & importMeterCsvs
+  assert.throws(() => parseCsv("Giorno;00:00-00:15\n\u0000binarypayload"), /Binary file detected/);
+  const sixteen = Array.from({ length: METER_LIMITS.maxFiles + 1 }, () => "timestamp,kwh\n2025-01-01 00:00,0.1");
+  assert.throws(() => importMeterCsvs(sixteen), /Too many files/);
 });

@@ -53,8 +53,9 @@ const year = simulate({ ...home, battery_kwh: 5 }); // costs, savings, self-suff
 With a meter file:
 
 ```js
-import { parseCsv, toYear } from "energysimulator-engine/meter";
+import { parseCsv, toYear, importMeterCsv, importMeterCsvs, validateMeterFiles } from "energysimulator-engine/meter";
 ```
+*(Pass multiple monthly exports—such as 12 Italian e-distribuzione monthly CSVs—to `importMeterCsvs(texts)` to merge and deduplicate chronologically with built-in file count, size and binary guards.)*
 
 Hourly prices: pass `tariff: "dynamic"` and `spot_prices`, the `hourly` list from `data/prices/<country>.json` (20 countries included: AT, AU, BE, CH, CZ, DE, DK, FI, FR, GR, HU, IT, LU, NL, NO, PL, PT, SE, SI, US), shifted to match your `import_price` and `export_price` averages while keeping the real hourly pattern.
 Multi-window Time-of-Use (TOU) tariffs: pass `tariff: "tou"` and `tou_schedule` — either a built-in preset key from `TOU_PRESETS` (`"uk_octopus_flux"`, `"uk_octopus_go"`, `"es_20td"`, `"us_ca_nem3"`, `"pt_trihoraria"`, `"pt_trihoraria_2027"`, `"it_f123"`, `"fr_hchp"`) or a custom array of `{ from, to, import, export?, days?: "all" | "weekday" | "weekend" | "saturday" | "sunday", season?: "all" | "winter" | "summer" }` windows. Window edges go down to a quarter-hour (`17.5` = 17:30), `season: "summer"` means the Daylight Saving Time days, and separate `"saturday"` / `"sunday"` rules model tariffs like Italian ARERA F1/F2/F3 (Saturday 07–23 F2, Sunday all-day F3). Supports asymmetric peak export prices, smart EV/boiler/heat-pump shifting, and optional `battery_grid_export`.
