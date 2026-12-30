@@ -55,6 +55,12 @@ export const DEFAULTS = {
   night_to: 7, // daynight: first day hour
   tou_schedule: null, // tou: preset key in TOU_PRESETS or array of { from, to, import, export?, days?: 'all'|'weekday'|'weekend'|'saturday'|'sunday', season?: 'all'|'winter'|'summer' }; half hours as 17.5
   spot_prices: null, // dynamic: 8760 hourly day-ahead prices (per kWh) for the chosen country
+  spot_mode: "shifted", // 'shifted' (shift spot_prices average to import_price/export_price) | 'direct' (raw wholesale + VAT + energy_tax + markups)
+  spot_vat_pct: 0, // direct dynamic mode: VAT % added to wholesale spot_prices on grid import (e.g. 21 in NL/BE, 19 in DE)
+  spot_export_vat_pct: 0, // direct dynamic mode: optional VAT % on grid export (0 when residential feed-in is paid excl. VAT)
+  import_markup: 0, // direct dynamic mode: supplier per-kWh markup added on grid import (local currency/kWh)
+  export_markup: 0, // direct dynamic mode: supplier per-kWh fee subtracted on grid export (negative = bonus added to export)
+  standing_charge_year: 0, // fixed annual supplier standing charge (local currency/yr; cancels out of PV/battery savings)
   battery_grid_export: false, // dynamic / tou: allow battery to discharge spare charge back to grid at peak prices
   energy_tax: 0, // per-kWh energy tax in import_price (e.g. 0.134 in NL) for double-tax trading calculations
   tax_refund_on_export: false, // dynamic + battery_grid_export: refund energy_tax on grid-to-grid battery export
@@ -360,11 +366,24 @@ export function stepPrices(input) {
   }
   if (input.tariff === "dynamic" && input.spot_prices && input.spot_prices.length >= DAYS * 24) {
     const spot = input.spot_prices;
+    const imp = new Float64Array(n), exp = new Float64Array(n);
+    if (input.spot_mode === "direct") {
+      const vatImp = 1 + Math.max(0, Number(input.spot_vat_pct) || 0) / 100;
+      const vatExp = 1 + Math.max(0, Number(input.spot_export_vat_pct) || 0) / 100;
+      const eTax = Math.max(0, Number(input.energy_tax) || 0);
+      const impM = Number(input.import_markup) || 0;
+      const expM = Number(input.export_markup) || 0;
+      for (let i = 0; i < n; i++) {
+        const p = spot[Math.floor(i / 4)];
+        imp[i] = p * vatImp + eTax + impM;
+        exp[i] = p * vatExp - expM - fee;
+      }
+      return { imp, exp };
+    }
     let sum = 0;
     for (let h = 0; h < DAYS * 24; h++) sum += spot[h];
     const avg = sum / (DAYS * 24);
     const addImp = input.import_price - avg, addExp = input.export_price - fee - avg;
-    const imp = new Float64Array(n), exp = new Float64Array(n);
     for (let i = 0; i < n; i++) {
       const p = spot[Math.floor(i / 4)];
       imp[i] = p + addImp;
@@ -1404,9 +1423,15 @@ export function simulate(raw) {
   const zeroSun = measuredSun || new Float64Array(load.length);
 
   // Auto-scale grid-charge margin for high-unit currencies (JPY, HUF, PLN, SEK, INR, KES, NGN, ...)
+  let refImportPrice = input.import_price;
+  if (prices && input.spot_mode === "direct") {
+    let s = 0;
+    for (let i = 0; i < prices.imp.length; i++) s += prices.imp[i];
+    refImportPrice = s / prices.imp.length;
+  }
   const margin = input.grid_charge_margin != null
     ? Math.max(0, Number(input.grid_charge_margin))
-    : (input.import_price > 1 ? input.import_price * 0.1 : GRID_CHARGE_MARGIN);
+    : (refImportPrice > 1 ? refImportPrice * 0.1 : GRID_CHARGE_MARGIN);
   const capRate = Math.max(0, Number(input.capacity_tariff_per_kw_year) || 0);
   const minPeakKw = Math.max(0, Number(input.capacity_min_kw ?? 2.5));
   const customPeakKw = Math.max(0, Number(input.peak_shaving_kw) || 0);
@@ -1506,13 +1531,14 @@ export function simulate(raw) {
   const v2hCapCost = capCost(pvV2hPeaks);
   const batCapCost = capCost(pvBatPeaks);
 
+  const standingCharge = Math.max(0, Number(input.standing_charge_year) || 0);
   const energyCost = (r) =>
     (prices ? costOfSeries(r, prices, taxRefund) : costOf(r.imported, r.exported, input)) +
     (useOutageInCost ? r.outageUnmet * generatorPrice : 0);
-  const costBase = energyCost(base) + baseCapCost;
-  const costPv = energyCost(pvOnly) + pvCapCost;
-  const costPvV2h = v2hEnabled ? energyCost(pvV2h) + v2hCapCost : costPv;
-  const costPvBat = batteryKwh > 0 ? energyCost(pvBat) + batCapCost : costPvV2h;
+  const costBase = energyCost(base) + baseCapCost + standingCharge;
+  const costPv = energyCost(pvOnly) + pvCapCost + standingCharge;
+  const costPvV2h = v2hEnabled ? energyCost(pvV2h) + v2hCapCost + standingCharge : costPv;
+  const costPvBat = batteryKwh > 0 ? energyCost(pvBat) + batCapCost + standingCharge : costPvV2h;
 
   const spreadYrs = resolveSpreadYears(input);
   const { pvCapex: netPvCapex, batCapex: netBatCapex, rawPv, rawBat, pvSubsidy, batSubsidy } = netCapex(input);
@@ -1959,4 +1985,95 @@ export function projectLifetime(raw, result = null) {
       spreadYears: spreadYrs,
     },
   };
+}
+
+/**
+ * Compare multiple electricity tariffs or supplier contracts side by side on the exact
+ * same home, solar, appliance, battery, or smart-meter profile.
+ *
+ * Each entry in `tariffs` is a plain object `{ id, label, baseline?, meta?, ...overrides }`
+ * where any simulation tariff field (`tariff`, `import_price`, `export_price`, `feed_in_fee`,
+ * `night_price`, `tou_schedule`, `spot_prices`, `spot_mode`, `spot_vat_pct`, `import_markup`,
+ * `export_markup`, `standing_charge_year`, `energy_tax`, `tax_refund_on_export`,
+ * `battery_grid_export`, `net_metering`, `curtail_negative`, ...) overrides `baseRaw`.
+ *
+ * Returns rows ranked cheapest-first (`rank: 1..N`) with `savingVsBaseline` computed against
+ * the first entry marked `baseline: true` (or the first entry in `tariffs` if none is marked).
+ */
+export function compareTariffs(baseRaw = {}, tariffs = []) {
+  if (!Array.isArray(tariffs) || tariffs.length === 0) return [];
+  const rows = tariffs.map((entry, idx) => {
+    const t = entry && typeof entry === "object" ? entry : {};
+    const { id, label, baseline, meta, ...overrides } = t;
+    const r = simulate({ ...baseRaw, ...overrides });
+    const standingCharge = Math.max(0, Number(r.input.standing_charge_year) || 0);
+    const annualCost = r.battery.cost;
+    const capacityCost = r.battery.capacityCost;
+    const energyCost = annualCost - standingCharge - capacityCost;
+    const importedKwh = r.battery.imported;
+    const exportedKwh = r.battery.exported;
+
+    let importCost = 0;
+    let exportRevenue = 0;
+    if (r.series.prices) {
+      const impS = r.series.pvBat.importSeries;
+      const expS = r.series.pvBat.exportSeries;
+      const pImp = r.series.prices.imp;
+      const pExp = r.series.prices.exp;
+      for (let i = 0; i < impS.length; i++) {
+        importCost += impS[i] * pImp[i];
+        exportRevenue += expS[i] * pExp[i];
+      }
+    } else {
+      const fee = Math.max(0, Number(r.input.feed_in_fee) || 0);
+      importCost = importedKwh * r.input.import_price;
+      if (r.input.net_metering === "annual") {
+        const netted = Math.min(importedKwh, exportedKwh);
+        const excess = Math.max(0, exportedKwh - importedKwh);
+        exportRevenue = netted * r.input.import_price + excess * r.input.export_price - exportedKwh * fee;
+      } else {
+        exportRevenue = exportedKwh * (r.input.export_price - fee);
+      }
+    }
+
+    return {
+      _idx: idx,
+      id: id != null ? String(id) : `tariff_${idx + 1}`,
+      label: label != null ? String(label) : (id != null ? String(id) : `Tariff ${idx + 1}`),
+      tariff: r.input.tariff,
+      baseline: !!baseline,
+      annualCost,
+      energyCost,
+      standingCharge,
+      capacityCost,
+      taxRefunded: r.battery.taxRefunded,
+      importedKwh,
+      exportedKwh,
+      curtailedKwh: r.battery.curtailed,
+      importCost,
+      exportRevenue,
+      avgImportPrice: importedKwh > 0 ? importCost / importedKwh : null,
+      avgExportPrice: exportedKwh > 0 ? exportRevenue / exportedKwh : null,
+      batterySaving: r.battery.saving,
+      paybackYears: r.battery.paybackYears,
+      savingVsBaseline: 0,
+      savingVsCheapest: 0,
+      rank: 0,
+      meta: meta !== undefined ? meta : null,
+      result: r,
+    };
+  });
+
+  const baselineRow = rows.find((x) => x.baseline) || rows[0];
+  const baselineCost = baselineRow.annualCost;
+  rows.sort((a, b) => a.annualCost - b.annualCost || a._idx - b._idx);
+  const cheapestCost = rows[0].annualCost;
+
+  return rows.map((row, i) => {
+    const { _idx, ...clean } = row;
+    clean.rank = i + 1;
+    clean.savingVsBaseline = baselineCost - clean.annualCost;
+    clean.savingVsCheapest = clean.annualCost - cheapestCost;
+    return clean;
+  });
 }

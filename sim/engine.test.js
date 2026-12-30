@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { DEFAULTS, simulate, buildYear, dispatch, sweepBattery, dayView, monthlyPeaks, buildOutageMask, isV2hPluggedIn, resolveLocalTemp, dailyOutdoorTemp, heatPumpCop, dailySolarCloud, isDstDay, solarShape, tiltSeasonFactor, compareOptions, projectLifetime, BATTERY, CURRENCIES, TOU_PRESETS, DAYS, STEPS_PER_DAY } from "./engine.js";
+import { DEFAULTS, simulate, buildYear, dispatch, sweepBattery, dayView, monthlyPeaks, buildOutageMask, isV2hPluggedIn, resolveLocalTemp, dailyOutdoorTemp, heatPumpCop, dailySolarCloud, isDstDay, solarShape, tiltSeasonFactor, compareOptions, compareTariffs, projectLifetime, BATTERY, CURRENCIES, TOU_PRESETS, DAYS, STEPS_PER_DAY } from "./engine.js";
 
 const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg}: ${a} vs ${b}`);
 
@@ -1168,4 +1168,114 @@ test("grid_power_limit_kw enforces contracted meter limit and reports exceedance
   assert.equal(clamped.gridLimit.limitKw, 100, "grid_power_limit_kw clamps at 100 kW");
   const v2hLim = simulate({ ...homeEv, battery_kwh: 0, v2h_enabled: true, v2h_kwh: 20, v2h_schedule: "home", grid_power_limit_kw: 3 });
   assert.ok(v2hLim.gridLimit.batExceedSteps < v2hLim.gridLimit.pvExceedSteps, "V2H shaves peaks under grid_power_limit_kw");
+});
+
+test("spot_mode 'direct' and standing_charge_year calculate exact retail dynamic prices without altering PV/battery savings", () => {
+  assert.equal(DEFAULTS.spot_mode, "shifted");
+  assert.equal(DEFAULTS.spot_vat_pct, 0);
+  assert.equal(DEFAULTS.standing_charge_year, 0);
+
+  const spot = new Float64Array(DAYS * 24);
+  for (let h = 0; h < DAYS * 24; h++) {
+    const hr = h % 24;
+    spot[h] = hr >= 11 && hr <= 14 ? -0.02 : hr >= 17 && hr <= 21 ? 0.22 : 0.08;
+  }
+
+  // Exact per-step formula: imp = spot * (1 + vat) + energy_tax + import_markup, exp = spot * (1 + expVat) - export_markup - fee
+  const p = stepPrices({
+    tariff: "dynamic",
+    spot_prices: spot,
+    spot_mode: "direct",
+    spot_vat_pct: 21,
+    spot_export_vat_pct: 0,
+    energy_tax: 0.11085,
+    import_markup: 0.0182,
+    export_markup: -0.0182, // supplier adds markup back on export
+    feed_in_fee: 0,
+  });
+  near(p.imp[12 * 4], -0.02 * 1.21 + 0.11085 + 0.0182, 1e-9, "midday negative spot incl VAT + tax + markup");
+  near(p.imp[19 * 4], 0.22 * 1.21 + 0.11085 + 0.0182, 1e-9, "evening peak spot incl VAT + tax + markup");
+  near(p.exp[12 * 4], -0.02 + 0.0182, 1e-9, "midday export excl VAT + supplier bonus");
+  near(p.exp[19 * 4], 0.22 + 0.0182, 1e-9, "evening export excl VAT + supplier bonus");
+
+  // Standing charge adds equally to base/pv/v2h/battery cost so PV & battery savings stay identical
+  const noSc = simulate({
+    consumption_kwh: 4000, pv_kwp: 4, battery_kwh: 5,
+    tariff: "dynamic", spot_prices: spot, spot_mode: "direct",
+    spot_vat_pct: 21, energy_tax: 0.11085, import_markup: 0.02, standing_charge_year: 0,
+  });
+  const withSc = simulate({
+    consumption_kwh: 4000, pv_kwp: 4, battery_kwh: 5,
+    tariff: "dynamic", spot_prices: spot, spot_mode: "direct",
+    spot_vat_pct: 21, energy_tax: 0.11085, import_markup: 0.02, standing_charge_year: 84,
+  });
+  near(withSc.base.cost - noSc.base.cost, 84, 1e-9, "standing charge added to base.cost");
+  near(withSc.pv.cost - noSc.pv.cost, 84, 1e-9, "standing charge added to pv.cost");
+  near(withSc.battery.cost - noSc.battery.cost, 84, 1e-9, "standing charge added to battery.cost");
+  near(withSc.pv.saving, noSc.pv.saving, 1e-9, "standing charge does not distort PV saving");
+  near(withSc.battery.saving, noSc.battery.saving, 1e-9, "standing charge does not distort battery saving");
+});
+
+test("compareTariffs ranks flat, TOU and dynamic contracts fairly across low/high use and battery double-tax", () => {
+  assert.deepEqual(compareTariffs({}, []), []);
+
+  const spot = new Float64Array(DAYS * 24);
+  for (let h = 0; h < DAYS * 24; h++) {
+    const hr = h % 24;
+    spot[h] = hr >= 1 && hr <= 5 ? 0.03 : hr >= 11 && hr <= 15 ? 0.01 : hr >= 17 && hr <= 21 ? 0.28 : 0.09;
+  }
+
+  // 1. Standing charge vs per-kWh markup crossover between low-use and high-use homes
+  const contracts = [
+    {
+      id: "fixed", label: "1-yr Fixed", baseline: true,
+      tariff: "flat", import_price: 0.31, export_price: 0.12, feed_in_fee: 0.09, standing_charge_year: 95,
+    },
+    {
+      id: "low_fixed", label: "Low Standing / Higher Markup",
+      tariff: "dynamic", spot_prices: spot, spot_mode: "direct", spot_vat_pct: 21,
+      energy_tax: 0.11085, import_markup: 0.028, export_markup: 0, standing_charge_year: 60,
+    },
+    {
+      id: "low_markup", label: "High Standing / Lower Markup",
+      tariff: "dynamic", spot_prices: spot, spot_mode: "direct", spot_vat_pct: 21,
+      energy_tax: 0.11085, import_markup: 0.014, export_markup: 0, standing_charge_year: 108,
+    },
+  ];
+  const lowUse = compareTariffs({ consumption_kwh: 1400, pv_kwp: 0, battery_kwh: 0 }, contracts);
+  assert.equal(lowUse.length, 3);
+  assert.equal(lowUse[0].rank, 1);
+  assert.equal(lowUse[0].id, "low_fixed", "at 1,400 kWh low standing charge wins");
+  assert.equal(lowUse[0].savingVsCheapest, 0);
+  const fixedLow = lowUse.find((r) => r.id === "fixed");
+  near(fixedLow.savingVsBaseline, 0, 1e-9, "baseline has 0 saving vs itself");
+  near(lowUse[0].savingVsBaseline, fixedLow.annualCost - lowUse[0].annualCost, 1e-9, "savingVsBaseline exact");
+  near(lowUse[0].annualCost, lowUse[0].energyCost + lowUse[0].standingCharge + lowUse[0].capacityCost, 1e-9, "cost breakdown sums exactly");
+  assert.ok(lowUse[0].avgImportPrice > 0.20 && lowUse[0].avgImportPrice < 0.36, `weighted avgImportPrice realistic (got ${lowUse[0].avgImportPrice.toFixed(4)})`);
+
+  const highUse = compareTariffs({ consumption_kwh: 6000, pv_kwp: 0, battery_kwh: 0, ev_kwh: 2500, ev_charging: "smart" }, contracts);
+  assert.equal(highUse[0].id, "low_markup", "at 8,500 kWh lower per-kWh markup beats lower standing charge");
+  assert.ok(highUse[0].avgImportPrice < lowUse[0].avgImportPrice - 0.03, "smart EV charging materially lowers weighted average import price");
+  assert.ok(highUse[0].savingVsBaseline > 350, `smart EV + dynamic beats fixed by >€350/yr (got €${highUse[0].savingVsBaseline.toFixed(0)})`);
+
+  // 2. Battery grid-to-grid arbitrage with vs without double energy tax refund
+  const batContracts = [
+    {
+      id: "no_refund", label: "Dynamic (no double-tax refund)", baseline: true,
+      tariff: "dynamic", spot_prices: spot, spot_mode: "direct", spot_vat_pct: 21,
+      energy_tax: 0.11085, import_markup: 0.018, export_markup: 0, standing_charge_year: 84,
+      battery_grid_export: true, tax_refund_on_export: false,
+    },
+    {
+      id: "with_refund", label: "Dynamic (double-tax refund)",
+      tariff: "dynamic", spot_prices: spot, spot_mode: "direct", spot_vat_pct: 21,
+      energy_tax: 0.11085, import_markup: 0.018, export_markup: 0, standing_charge_year: 84,
+      battery_grid_export: true, tax_refund_on_export: true, meta: { doubleTaxRefund: true },
+    },
+  ];
+  const batComp = compareTariffs({ consumption_kwh: 3500, pv_kwp: 4, battery_kwh: 10 }, batContracts);
+  assert.equal(batComp[0].id, "with_refund", "double-tax refund tariff ranks #1 for grid-exporting battery");
+  assert.ok(batComp[0].taxRefunded > 50, `significant double-tax refund captured (€${batComp[0].taxRefunded.toFixed(0)})`);
+  assert.ok(batComp[0].savingVsBaseline > 20, `refund reduces annual bill vs no-refund (€${batComp[0].savingVsBaseline.toFixed(0)})`);
+  assert.deepEqual(batComp[0].meta, { doubleTaxRefund: true }, "caller metadata preserved cleanly");
 });

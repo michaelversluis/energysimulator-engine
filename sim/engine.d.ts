@@ -5,6 +5,7 @@ export const GRID_CHARGE_MARGIN: number;
 export type ProfileName = "home" | "home_wfh" | "business";
 export type NetMeteringMode = "none" | "annual";
 export type TariffMode = "flat" | "daynight" | "tou" | "dynamic";
+export type SpotPricingMode = "shifted" | "direct";
 export type TouPresetName = "uk_octopus_flux" | "uk_octopus_go" | "es_20td" | "us_ca_nem3" | "pt_trihoraria" | "pt_trihoraria_2027" | "it_f123" | "fr_hchp";
 
 export interface TouWindow {
@@ -99,6 +100,12 @@ export interface SimulationInput {
   night_to?: number;
   tou_schedule?: TouPresetName | TouWindow[] | null;
   spot_prices?: ArrayLike<number> | null;
+  spot_mode?: SpotPricingMode;
+  spot_vat_pct?: number;
+  spot_export_vat_pct?: number;
+  import_markup?: number;
+  export_markup?: number;
+  standing_charge_year?: number;
   battery_grid_export?: boolean;
   energy_tax?: number;
   tax_refund_on_export?: boolean;
@@ -175,6 +182,12 @@ export interface ResolvedSimulationInput {
   night_to: number;
   tou_schedule: TouPresetName | TouWindow[] | null;
   spot_prices: ArrayLike<number> | null;
+  spot_mode: SpotPricingMode;
+  spot_vat_pct: number;
+  spot_export_vat_pct: number;
+  import_markup: number;
+  export_markup: number;
+  standing_charge_year: number;
   battery_grid_export: boolean;
   energy_tax: number;
   tax_refund_on_export: boolean;
@@ -466,6 +479,39 @@ export interface ComparisonOption {
   answer?: VerdictAnswer;
 }
 
+export interface TariffComparisonOption extends SimulationInput {
+  id?: string;
+  label?: string;
+  baseline?: boolean;
+  meta?: unknown;
+}
+
+export interface TariffComparisonRow {
+  id: string;
+  label: string;
+  tariff: TariffMode;
+  baseline: boolean;
+  annualCost: number;
+  energyCost: number;
+  standingCharge: number;
+  capacityCost: number;
+  taxRefunded: number;
+  importedKwh: number;
+  exportedKwh: number;
+  curtailedKwh: number;
+  importCost: number;
+  exportRevenue: number;
+  avgImportPrice: number | null;
+  avgExportPrice: number | null;
+  batterySaving: number;
+  paybackYears: number | null;
+  savingVsBaseline: number;
+  savingVsCheapest: number;
+  rank: number;
+  meta: unknown;
+  result: SimulationResult;
+}
+
 export function stepPrices(input: SimulationInput): StepPrices | null;
 export function isV2hPluggedIn(day: number, hour: number, schedule?: V2hSchedule): boolean;
 export function monthlyPeaks(importSeries: ArrayLike<number>, minKw?: number): MonthlyPeaks;
@@ -491,4 +537,5 @@ export function lifetimeValue(saving: number, capex: number, years?: number, ann
 export function batteryVerdict(raw?: SimulationInput, rows?: SweepRow[]): BatteryVerdict | null;
 export function monthly(result: SimulationResult): MonthlyRow[];
 export function compareOptions(raw?: SimulationInput, precomputed?: { result?: SimulationResult | null; verdict?: BatteryVerdict | null }): ComparisonOption[];
+export function compareTariffs(baseRaw?: SimulationInput, tariffs?: TariffComparisonOption[]): TariffComparisonRow[];
 export function projectLifetime(raw?: SimulationInput, result?: SimulationResult | null): LifetimeProjection;
