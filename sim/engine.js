@@ -35,10 +35,12 @@ export const DEFAULTS = {
   dst: true, // shift solar noon by +1 h in summer (Daylight Saving Time)
   battery_kwh: 0,
   battery_max_kw: 0, // optional max battery charge/discharge power in kW (0 = auto 0.5C; e.g. 0.8 for an 800 W plug-in battery; up to 100 kW)
+  battery_location: "indoor", // 'indoor' (conditioned ~20°C) | 'garage' (unheated garage/shed) | 'outdoor' (exterior wall/enclosure)
   curtail_negative: false, // curtail solar surplus to 0 kW during steps with negative effective export price
   max_export_kw: null, // optional grid export limit in kW (null = unlimited, 0 = zero-export, e.g. 5 for 5 kW cap)
-  backup_reserve_pct: 0, // percentage of battery_kwh reserved for grid outages (0..80; untouched during normal grid-connected operation)
+  backup_reserve_pct: 0, // percentage of battery_kwh reserved for grid outages (0..80; up to 100 for pure backup storage)
   grid_outage_hours_per_day: 0, // average daily grid outage duration in hours (0..18; deterministic evening-weighted schedule)
+  blackout_hours: 72, // multi-day continuous blackout stress-test duration in hours (1..168; default 72 h EU preparedness standard)
   generator_price_per_kwh: 0, // optional backup petrol/diesel generator fuel cost per kWh during grid outages (local currency)
   essential_load_kw: 0.4, // essential emergency load in kW (fridge, Wi-Fi, lights, pump) for backup survival hours
   import_price: 0.3,
@@ -227,6 +229,13 @@ export const TOU_PRESETS = {
       { from: 0, to: 5, import: 0.08, export: 0.15, days: "all" },
     ],
   },
+  uk_octopus_iog: {
+    label: "UK Intelligent Octopus Go (7p night)",
+    country: "GB", currency: "£", import_price: 0.27, export_price: 0.15,
+    windows: [
+      { from: 23.5, to: 5.5, import: 0.07, export: 0.15, days: "all" },
+    ],
+  },
   es_20td: {
     label: "Spain 2.0TD (Valle / Llano / Punta)",
     country: "ES", currency: "€", import_price: 0.18, export_price: 0.06,
@@ -272,6 +281,9 @@ export const TOU_PRESETS = {
   it_f123: {
     label: "Italy F1 / F2 / F3 (ARERA)",
     country: "IT", currency: "€", import_price: 0.23, export_price: 0.10,
+    // Italian national public holidays (0-based day-of-year, non-leap): all-day F3 like Sunday
+    // (1 Jan, 6 Jan, Easter Monday, 25 Apr, 1 May, 2 Jun, 15 Aug, 1 Nov, 8 Dec, 25 Dec, 26 Dec).
+    holidays: [0, 5, 110, 114, 120, 152, 226, 304, 341, 358, 359],
     windows: [
       { from: 8, to: 19, import: 0.31, export: 0.10, days: "weekday" },
       { from: 7, to: 8, import: 0.27, export: 0.10, days: "weekday" },
@@ -351,9 +363,13 @@ export function stepPrices(input) {
           }
         }
       }
+      const holidayList = Array.isArray(input.tou_holidays)
+        ? input.tou_holidays
+        : (preset && Array.isArray(preset.holidays) ? preset.holidays : null);
+      const holidaySet = holidayList && holidayList.length ? new Set(holidayList) : null;
       for (let d = 0; d < DAYS; d++) {
         const wd = (d + 3) % 7; // 0=Mon..4=Fri, 5=Sat, 6=Sun
-        const dtIdx = wd === 5 ? 1 : wd === 6 ? 2 : 0;
+        const dtIdx = (holidaySet && holidaySet.has(d)) ? 2 : (wd === 5 ? 1 : wd === 6 ? 2 : 0);
         const t = (isDstDay(d, input.hemisphere) ? summerTables : winterTables)[dtIdx];
         const base = d * STEPS_PER_DAY;
         for (let s = 0; s < STEPS_PER_DAY; s++) {
@@ -393,7 +409,6 @@ export function stepPrices(input) {
   }
   return null;
 }
-
 
 // ---- shapes -------------------------------------------------------------
 
@@ -516,6 +531,114 @@ export function resolveLocalTemp(localTemp) {
     return out;
   }
   return null;
+}
+
+/**
+ * Compute climate-adjusted battery degradation and cold-weather self-heating energy for
+ * `battery_location`:
+ * - "indoor" (default): conditioned 18–22 °C, zero climate wear penalty, zero heater draw.
+ * - "garage": thermally buffered unheated garage/shed (warmer in hot summers, cooler in winter).
+ * - "outdoor": exterior wall/cabinet exposed to local ambient temperatures (Arrhenius heat aging
+ *   above 22 °C and LFP freeze-protection self-heating + cold-charge stress below 2 °C / 0 °C).
+ * Uses real `local_temp` (e.g. NASA POWER) when provided, otherwise `dailyOutdoorTemp()`.
+ */
+export function batteryClimate(raw = {}, batteryKwh = null) {
+  const input = { ...DEFAULTS, ...raw };
+  const loc = input.battery_location === "garage" || input.battery_location === "outdoor" ? input.battery_location : "indoor";
+  const baseDeg = Math.max(0, Math.min(20, Number(input.battery_degradation_pct ?? DEFAULTS.battery_degradation_pct)));
+  const cap = batteryKwh != null ? Math.max(0, Number(batteryKwh) || 0) : Math.max(0, Number(input.battery_kwh) || 0);
+  if (loc === "indoor") {
+    return {
+      location: "indoor",
+      avgTempC: 20,
+      minTempC: 18,
+      maxTempC: 22,
+      hotDays: 0,
+      freezingDays: 0,
+      baseDegradationPct: baseDeg,
+      effectiveDegradationPct: baseDeg,
+      climateWearPenaltyPct: 0,
+      heaterKwhYear: 0,
+    };
+  }
+  const localDaily = resolveLocalTemp(input.local_temp);
+  const hemi = input.hemisphere || "north";
+  let sumT = 0, minT = Infinity, maxT = -Infinity;
+  let hotDays = 0, freezingDays = 0;
+  let arrhSum = 0;
+  let coldDegDays = 0;
+
+  for (let d = 0; d < DAYS; d++) {
+    const outT = localDaily ? localDaily[d] : dailyOutdoorTemp(d, hemi);
+    // Garage buffers winter cold toward house thermal mass (~45% toward 18 °C), while in summer
+    // heat it traps inverter/roof warmth instead of cooling down. Outdoor follows ambient + solar cabinet warmth.
+    const cellEnvT = loc === "garage"
+      ? (outT < 20 ? 0.55 * outT + 0.45 * 18 : 0.85 * outT + 0.15 * 20 + (outT > 24 ? 2.5 : 0))
+      : outT + (outT > 24 ? 3.0 : 0);
+    sumT += cellEnvT;
+    if (cellEnvT < minT) minT = cellEnvT;
+    if (cellEnvT > maxT) maxT = cellEnvT;
+    if (cellEnvT > 28) hotDays++;
+    if (cellEnvT < 0) freezingDays++;
+    if (cellEnvT > 22) {
+      // Arrhenius calendar-aging factor (Ea/R ≈ 4200 K, ~1.55x at 30 °C, ~2.25x at 38 °C, capped at 3.5x).
+      const f = Math.exp(4200 * (1 / 295.15 - 1 / (cellEnvT + 273.15)));
+      arrhSum += Math.min(3.5, Math.max(1, f));
+    } else {
+      arrhSum += 1;
+    }
+    if (cellEnvT < 2) coldDegDays += (2 - cellEnvT);
+  }
+  const hotFactor = arrhSum / DAYS;
+  const hotExtra = baseDeg * 0.6 * Math.max(0, hotFactor - 1);
+  const coldExtra = Math.min(1.2, freezingDays * 0.008);
+  const climateWearPenaltyPct = Math.min(6.0, hotExtra + coldExtra);
+  const effectiveDegradationPct = Math.min(20, baseDeg + climateWearPenaltyPct);
+  // Thermostatic LFP freeze-protection pad (~0.04 kWh per kWh capacity per degree-day below 2 °C).
+  const heaterKwhYear = cap > 0 ? cap * coldDegDays * 0.04 : 0;
+
+  return {
+    location: loc,
+    avgTempC: sumT / DAYS,
+    minTempC: minT,
+    maxTempC: maxT,
+    hotDays,
+    freezingDays,
+    baseDegradationPct: baseDeg,
+    effectiveDegradationPct,
+    climateWearPenaltyPct,
+    heaterKwhYear,
+  };
+}
+
+function simulateBlackoutSurvival(sun, batteryKwh, startSocKwh, startDay, hours, essentialKw, maxStepKwh) {
+  const totalSteps = Math.max(1, Math.round(hours * 4));
+  if (!(batteryKwh > 0) || !(essentialKw > 0)) return 0;
+  const eff = Math.sqrt(BATTERY.roundTrip);
+  let soc = Math.max(0, Math.min(batteryKwh, startSocKwh));
+  const stepLoad = essentialKw * STEP_H;
+  const n = DAYS * STEPS_PER_DAY;
+  // Start blackout at 18:00 (realistic worst-case right after sunset).
+  const offset = startDay * STEPS_PER_DAY + 72;
+  for (let k = 0; k < totalSteps; k++) {
+    const p = sun[(offset + k) % n];
+    const direct = Math.min(stepLoad, p);
+    const surplus = p - direct;
+    const deficit = stepLoad - direct;
+    if (surplus > 0) {
+      const room = (batteryKwh - soc) / eff;
+      const take = Math.min(surplus, room, maxStepKwh);
+      soc += take * eff;
+    } else if (deficit > 0) {
+      const avail = Math.min(soc * eff, maxStepKwh);
+      if (avail + 1e-9 < deficit) {
+        const frac = deficit > 0 ? Math.max(0, avail / deficit) : 0;
+        return (k + frac) * STEP_H;
+      }
+      soc = Math.max(0, soc - deficit / eff);
+    }
+  }
+  return totalSteps * STEP_H;
 }
 
 function addApplianceLoad(target, annualKwh, hourlyShape, seasonFn, hemisphere) {
@@ -947,7 +1070,7 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
   const n = load.length;
   const cap = batteryKwh;
   const minSoc = (BATTERY.minSocPct / 100) * cap;
-  const backupReservePct = opts && Number(opts.backupReservePct) > 0 ? Math.min(80, Number(opts.backupReservePct)) : 0;
+  const backupReservePct = opts && Number(opts.backupReservePct) > 0 ? Math.min(100, Number(opts.backupReservePct)) : 0;
   const backupReserveKwh = cap * (backupReservePct / 100);
   const normalMinSoc = Math.max(minSoc, backupReserveKwh);
   const outageMask = opts && opts.outageMask && opts.outageMask.length >= n ? opts.outageMask : null;
@@ -1442,8 +1565,9 @@ export function simulate(raw) {
   const v2hSchedule = input.v2h_schedule || "workdays";
   const batteryKwh = Math.max(0, Number(input.battery_kwh) || 0);
   const batteryMaxKw = Number(input.battery_max_kw) > 0 ? Math.min(100, Number(input.battery_max_kw)) : 0;
-  const backupReservePct = Math.max(0, Math.min(80, Number(input.backup_reserve_pct) || 0));
+  const backupReservePct = Math.max(0, Math.min(100, Number(input.backup_reserve_pct) || 0));
   const outageHoursPerDay = Math.max(0, Math.min(18, Number(input.grid_outage_hours_per_day) || 0));
+  const blackoutHours = Math.max(1, Math.min(168, Math.round(Number(input.blackout_hours ?? DEFAULTS.blackout_hours) || 72)));
   const outageDailySteps = Math.round(outageHoursPerDay * 4);
   const outageHoursPerYear = outageDailySteps * STEP_H * DAYS;
   const outageMask = outageDailySteps > 0 ? buildOutageMask(outageHoursPerDay) : null;
@@ -1531,6 +1655,10 @@ export function simulate(raw) {
   const v2hCapCost = capCost(pvV2hPeaks);
   const batCapCost = capCost(pvBatPeaks);
 
+  const climate = batteryClimate(input, batteryKwh);
+  const heaterCostYear = batteryKwh > 0 && climate.heaterKwhYear > 0
+    ? climate.heaterKwhYear * refImportPrice
+    : 0;
   const standingCharge = Math.max(0, Number(input.standing_charge_year) || 0);
   const energyCost = (r) =>
     (prices ? costOfSeries(r, prices, taxRefund) : costOf(r.imported, r.exported, input)) +
@@ -1538,7 +1666,7 @@ export function simulate(raw) {
   const costBase = energyCost(base) + baseCapCost + standingCharge;
   const costPv = energyCost(pvOnly) + pvCapCost + standingCharge;
   const costPvV2h = v2hEnabled ? energyCost(pvV2h) + v2hCapCost + standingCharge : costPv;
-  const costPvBat = batteryKwh > 0 ? energyCost(pvBat) + batCapCost + standingCharge : costPvV2h;
+  const costPvBat = batteryKwh > 0 ? energyCost(pvBat) + batCapCost + standingCharge + heaterCostYear : costPvV2h;
 
   const spreadYrs = resolveSpreadYears(input);
   const { pvCapex: netPvCapex, batCapex: netBatCapex, rawPv, rawBat, pvSubsidy, batSubsidy } = netCapex(input);
@@ -1591,6 +1719,20 @@ export function simulate(raw) {
     : 0;
   const reserveKwh = batteryKwh * (backupReservePct / 100);
   const avgLoadKw = pvBat.consumed / (DAYS * 24);
+  const batPowerKw = batteryKwh > 0 ? (batteryMaxKw > 0 ? batteryMaxKw : batteryKwh * BATTERY.powerFactorC) : 0;
+  const maxStepKwh = batPowerKw * STEP_H;
+  const summerDay = input.hemisphere === "south" ? 355 : 172;
+  const winterDay = input.hemisphere === "south" ? 197 : 15;
+  const summerSurvivedHours = simulateBlackoutSurvival(sun, batteryKwh, batteryKwh, summerDay, blackoutHours, essentialLoadKw, maxStepKwh);
+  const winterSurvivedHours = simulateBlackoutSurvival(sun, batteryKwh, batteryKwh, winterDay, blackoutHours, essentialLoadKw, maxStepKwh);
+  const winterReserveSurvivedHours = simulateBlackoutSurvival(sun, batteryKwh, reserveKwh, winterDay, blackoutHours, essentialLoadKw, maxStepKwh);
+  const climateFade = climate.location === "indoor" ? VERDICT.fade : climate.effectiveDegradationPct / 100;
+  const lifetimeEnergyCredit = batteryKwh > 0
+    ? lifetimeValue(Math.max(0, savingBat), 0, VERDICT.years, spreadYrs > 0 ? batSubsidy / spreadYrs : 0, spreadYrs, climateFade)
+    : 0;
+  const netMonthlyCostForSecurity = batteryKwh > 0
+    ? Math.max(0, batCapex - lifetimeEnergyCredit) / (VERDICT.years * 12)
+    : 0;
 
   let pvMaxStep = 0, batMaxStep = 0;
   let pvExceedSteps = 0, batExceedSteps = 0;
@@ -1697,7 +1839,15 @@ export function simulate(raw) {
       outageUnmetKwh,
       outageCoveredPct,
       generatorSaving,
+      blackoutHours,
+      summerSurvivedHours,
+      summerSurvives: summerSurvivedHours >= blackoutHours - 1e-6,
+      winterSurvivedHours,
+      winterSurvives: winterSurvivedHours >= blackoutHours - 1e-6,
+      winterReserveSurvivedHours,
+      netMonthlyCostForSecurity,
     },
+    climate: { ...climate, heaterCostYear },
     gridLimit,
     series: { load, sun, pvBat, prices },
   };
@@ -1743,10 +1893,10 @@ export const VERDICT = {
 
 /** What a battery leaves over its life: the yearly saving, shrinking with wear and
  *  discounted for interest (plus optional annual tax-credit installments), minus the upfront purchase price. */
-export function lifetimeValue(saving, capex, years = VERDICT.years, annualTaxCredit = 0, spreadYears = 0) {
+export function lifetimeValue(saving, capex, years = VERDICT.years, annualTaxCredit = 0, spreadYears = 0, fade = VERDICT.fade) {
   let v = -capex;
   for (let y = 1; y <= years; y++) {
-    const energy = saving * (1 - VERDICT.fade) ** (y - 1);
+    const energy = saving * (1 - fade) ** (y - 1);
     const credit = y <= spreadYears && annualTaxCredit > 0 ? annualTaxCredit : 0;
     v += (energy + credit) / (1 + VERDICT.discount) ** y;
   }
@@ -1763,20 +1913,22 @@ export function lifetimeValue(saving, capex, years = VERDICT.years, annualTaxCre
 export function batteryVerdict(raw, rows = sweepBattery(raw)) {
   const input = { ...DEFAULTS, ...raw };
   const spreadYrs = resolveSpreadYears(input);
+  const climate = batteryClimate(input, 10);
+  const fade = climate.location === "indoor" ? VERDICT.fade : climate.effectiveDegradationPct / 100;
   let best = null;
   for (const r of rows) {
     if (!(r.kwh > 0)) continue;
     const c = netCapex({ ...input, battery_kwh: r.kwh });
     const capex = spreadYrs > 0 ? c.rawBat : c.batCapex;
     const annualCredit = spreadYrs > 0 ? c.batSubsidy / spreadYrs : 0;
-    const value = lifetimeValue(r.saving, capex, VERDICT.years, annualCredit, spreadYrs);
+    const value = lifetimeValue(r.saving, capex, VERDICT.years, annualCredit, spreadYrs, fade);
     if (!best || (Number.isFinite(value) && (!Number.isFinite(best.expected) || value > best.expected))) {
       best = { ...r, capex, annualCredit, expected: value };
     }
   }
   if (!best) return null;
-  const low = lifetimeValue(best.saving * (1 - VERDICT.swing), best.capex, VERDICT.cautiousYears, best.annualCredit, spreadYrs);
-  const high = lifetimeValue(best.saving * (1 + VERDICT.swing), best.capex, VERDICT.years, best.annualCredit, spreadYrs);
+  const low = lifetimeValue(best.saving * (1 - VERDICT.swing), best.capex, VERDICT.cautiousYears, best.annualCredit, spreadYrs, fade);
+  const high = lifetimeValue(best.saving * (1 + VERDICT.swing), best.capex, VERDICT.years, best.annualCredit, spreadYrs, fade);
   // no saving at all (or non-finite input) is a plain no, also when the battery itself costs nothing
   const answer = !Number.isFinite(best.saving) || !Number.isFinite(best.expected) || best.saving <= 0 || best.expected < 0
     ? "no"
@@ -1896,7 +2048,8 @@ export function projectLifetime(raw, result = null) {
   const infl = (Number(input.price_inflation_pct) || 0) / 100;
   const intr = Math.max(0, Number(input.interest_pct) || 0) / 100;
   const pvDeg = Math.max(0, Math.min(20, Number(input.pv_degradation_pct) || 0)) / 100;
-  const batDeg = Math.max(0, Math.min(20, Number(input.battery_degradation_pct) || 0)) / 100;
+  const batClimate = r.climate || batteryClimate(input);
+  const batDeg = Math.max(0, Math.min(20, batClimate.effectiveDegradationPct)) / 100;
   const maint = Math.max(0, Number(input.annual_maintenance) || 0);
   const invCost = Math.max(0, Number(input.inverter_replacement_cost) || 0);
   const invYear = Math.max(1, Math.min(30, Math.round(Number(input.inverter_replacement_year) || 12)));

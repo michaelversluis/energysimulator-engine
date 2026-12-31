@@ -6,7 +6,8 @@ export type ProfileName = "home" | "home_wfh" | "business";
 export type NetMeteringMode = "none" | "annual";
 export type TariffMode = "flat" | "daynight" | "tou" | "dynamic";
 export type SpotPricingMode = "shifted" | "direct";
-export type TouPresetName = "uk_octopus_flux" | "uk_octopus_go" | "es_20td" | "us_ca_nem3" | "pt_trihoraria" | "pt_trihoraria_2027" | "it_f123" | "fr_hchp";
+export type TouPresetName = "uk_octopus_flux" | "uk_octopus_go" | "uk_octopus_iog" | "es_20td" | "us_ca_nem3" | "pt_trihoraria" | "pt_trihoraria_2027" | "it_f123" | "fr_hchp";
+export type BatteryLocation = "indoor" | "garage" | "outdoor";
 
 export interface TouWindow {
   /** Start hour, in quarter-hour steps (17.5 = 17:30). */
@@ -26,6 +27,7 @@ export interface TouPreset {
   currency: string;
   import_price: number;
   export_price: number;
+  holidays?: number[];
   windows: TouWindow[];
 }
 
@@ -80,10 +82,12 @@ export interface SimulationInput {
   dst?: boolean;
   battery_kwh?: number;
   battery_max_kw?: number;
+  battery_location?: BatteryLocation;
   curtail_negative?: boolean;
   max_export_kw?: number | null;
   backup_reserve_pct?: number;
   grid_outage_hours_per_day?: number;
+  blackout_hours?: number;
   generator_price_per_kwh?: number;
   essential_load_kw?: number;
   import_price?: number;
@@ -99,6 +103,7 @@ export interface SimulationInput {
   night_from?: number;
   night_to?: number;
   tou_schedule?: TouPresetName | TouWindow[] | null;
+  tou_holidays?: number[] | null;
   spot_prices?: ArrayLike<number> | null;
   spot_mode?: SpotPricingMode;
   spot_vat_pct?: number;
@@ -162,10 +167,12 @@ export interface ResolvedSimulationInput {
   dst: boolean;
   battery_kwh: number;
   battery_max_kw: number;
+  battery_location: BatteryLocation;
   curtail_negative: boolean;
   max_export_kw: number | null;
   backup_reserve_pct: number;
   grid_outage_hours_per_day: number;
+  blackout_hours: number;
   generator_price_per_kwh: number;
   essential_load_kw: number;
   import_price: number;
@@ -303,6 +310,27 @@ export interface BackupSummary {
   outageUnmetKwh: number;
   outageCoveredPct: number | null;
   generatorSaving: number;
+  blackoutHours: number;
+  summerSurvivedHours: number;
+  summerSurvives: boolean;
+  winterSurvivedHours: number;
+  winterSurvives: boolean;
+  winterReserveSurvivedHours: number;
+  netMonthlyCostForSecurity: number;
+}
+
+export interface BatteryClimateSummary {
+  location: BatteryLocation;
+  avgTempC: number;
+  minTempC: number;
+  maxTempC: number;
+  hotDays: number;
+  freezingDays: number;
+  baseDegradationPct: number;
+  effectiveDegradationPct: number;
+  climateWearPenaltyPct: number;
+  heaterKwhYear: number;
+  heaterCostYear?: number;
 }
 
 export interface GridLimitSummary {
@@ -382,6 +410,7 @@ export interface SimulationResult {
     paybackTotalYears: number | null;
   };
   backup: BackupSummary;
+  climate: BatteryClimateSummary & { heaterCostYear: number };
   gridLimit: GridLimitSummary;
   series: {
     load: Float64Array;
@@ -513,6 +542,7 @@ export interface TariffComparisonRow {
 }
 
 export function stepPrices(input: SimulationInput): StepPrices | null;
+export function batteryClimate(raw?: SimulationInput, batteryKwh?: number | null): BatteryClimateSummary;
 export function isV2hPluggedIn(day: number, hour: number, schedule?: V2hSchedule): boolean;
 export function monthlyPeaks(importSeries: ArrayLike<number>, minKw?: number): MonthlyPeaks;
 export function buildOutageMask(hoursPerDay: number): Uint8Array;
@@ -533,7 +563,7 @@ export function dispatch(
 export function simulate(raw?: SimulationInput): SimulationResult;
 export function dayView(result: SimulationResult, day: number): DayView;
 export function sweepBattery(raw?: SimulationInput, sizes?: number[]): SweepRow[];
-export function lifetimeValue(saving: number, capex: number, years?: number, annualTaxCredit?: number, spreadYears?: number): number;
+export function lifetimeValue(saving: number, capex: number, years?: number, annualTaxCredit?: number, spreadYears?: number, fade?: number): number;
 export function batteryVerdict(raw?: SimulationInput, rows?: SweepRow[]): BatteryVerdict | null;
 export function monthly(result: SimulationResult): MonthlyRow[];
 export function compareOptions(raw?: SimulationInput, precomputed?: { result?: SimulationResult | null; verdict?: BatteryVerdict | null }): ComparisonOption[];

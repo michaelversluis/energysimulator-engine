@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { DEFAULTS, simulate, buildYear, dispatch, sweepBattery, dayView, monthlyPeaks, buildOutageMask, isV2hPluggedIn, resolveLocalTemp, dailyOutdoorTemp, heatPumpCop, dailySolarCloud, isDstDay, solarShape, tiltSeasonFactor, compareOptions, compareTariffs, projectLifetime, BATTERY, CURRENCIES, TOU_PRESETS, DAYS, STEPS_PER_DAY } from "./engine.js";
+import { DEFAULTS, simulate, buildYear, dispatch, sweepBattery, dayView, monthlyPeaks, buildOutageMask, isV2hPluggedIn, resolveLocalTemp, dailyOutdoorTemp, heatPumpCop, dailySolarCloud, isDstDay, solarShape, tiltSeasonFactor, compareOptions, compareTariffs, batteryClimate, projectLifetime, BATTERY, CURRENCIES, TOU_PRESETS, DAYS, STEPS_PER_DAY } from "./engine.js";
 
 const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg}: ${a} vs ${b}`);
 
@@ -699,10 +699,13 @@ test("multi-window Time-of-Use (TOU) supports 3-tier asymmetric export, weekend 
   near(custP.exp[12 * 4], 0.08, 1e-9, "fallback base export minus feed_in_fee");
   near(custP.exp[18 * 4], 0.23, 1e-9, "peak export minus feed_in_fee");
   assert.ok(Object.keys(TOU_PRESETS).length >= 7, "at least 7 TOU presets exported");
-  // Italy F1/F2/F3 (ARERA: Sat 07–23 is F2, Sun all day is F3) and France HC/HP presets
+  // Italy F1/F2/F3 (ARERA: Sat 07–23 is F2, Sun & national public holidays all day are F3) and France HC/HP presets
   const itP = stepPrices({ tariff: "tou", tou_schedule: "it_f123" });
-  near(itP.imp[0 * 96 + 10 * 4], 0.31, 1e-9, "Italy Thu 10:00 F1 peak");
-  near(itP.imp[0 * 96 + 20 * 4], 0.27, 1e-9, "Italy Thu 20:00 F2 mid");
+  near(itP.imp[0 * 96 + 10 * 4], 0.23, 1e-9, "Italy Jan 1 Capodanno (day 0) all-day F3 holiday");
+  near(itP.imp[5 * 96 + 10 * 4], 0.23, 1e-9, "Italy Jan 6 Epifania (day 5) all-day F3 holiday");
+  near(itP.imp[226 * 96 + 10 * 4], 0.23, 1e-9, "Italy Aug 15 Ferragosto (day 226) all-day F3 holiday");
+  near(itP.imp[1 * 96 + 10 * 4], 0.31, 1e-9, "Italy Fri Jan 2 10:00 F1 peak");
+  near(itP.imp[1 * 96 + 20 * 4], 0.27, 1e-9, "Italy Fri Jan 2 20:00 F2 mid");
   near(itP.imp[2 * 96 + 12 * 4], 0.27, 1e-9, "Italy Sat 12:00 F2 Saturday");
   near(itP.imp[3 * 96 + 12 * 4], 0.23, 1e-9, "Italy Sun 12:00 F3 Sunday");
   const frP = stepPrices({ tariff: "tou", tou_schedule: "fr_hchp" });
@@ -793,10 +796,13 @@ test("backup_reserve_pct keeps reserve untouched on grid-connected days and lowe
     );
   }
   assert.ok(results[results.length - 1].battery.saving > 0, "80% reserve still allows 20% daily cycling");
-  // Out-of-range clamping (0..80)
-  const clampedHigh = simulate({ ...cfg, backup_reserve_pct: 95 });
-  assert.equal(clampedHigh.backup.reservePct, 80);
-  near(clampedHigh.battery.saving, results[results.length - 1].battery.saving, 1e-9, "95% clamps to 80%");
+  // 100% pure backup reserve keeps full pack untouched on normal grid days; >100% clamps to 100%
+  const pureBackup = simulate({ ...cfg, backup_reserve_pct: 100 });
+  assert.equal(pureBackup.backup.reservePct, 100);
+  near(pureBackup.battery.saving, 0, 1e-6, "100% pure backup has 0 daily cycling saving");
+  const clampedHigh = simulate({ ...cfg, backup_reserve_pct: 120 });
+  assert.equal(clampedHigh.backup.reservePct, 100);
+  near(clampedHigh.battery.saving, pureBackup.battery.saving, 1e-9, "120% clamps to 100%");
 });
 
 test("backup survival hours and buildOutageMask match exact deterministic math", () => {
@@ -992,12 +998,15 @@ test("Portugal tri-horária presets follow the ERSE daily cycle, before and afte
 test("TOU windows distinguish saturday vs sunday and Italy ARERA F1/F2/F3 follows real bands", () => {
   const at = (p, day, hour) => p.imp[day * STEPS_PER_DAY + hour * 4];
   const itP = stepPrices({ tariff: "tou", tou_schedule: "it_f123" });
-  // Day 0 = Thu (weekday), Day 4 = Mon (weekday), Day 2 = Sat, Day 3 = Sun
-  for (const wd of [0, 1, 4]) {
+  // Day 0 = Jan 1 (Capodanno — Italian national holiday -> all-day F3!), Days 1, 4 = regular weekdays, Day 2 = Sat, Day 3 = Sun
+  for (const wd of [1, 4]) {
     for (let h = 0; h < 24; h++) {
       const exp = (h >= 8 && h < 19) ? 0.31 : ((h >= 7 && h < 8) || (h >= 19 && h < 23)) ? 0.27 : 0.23;
       near(at(itP, wd, h), exp, 1e-9, `IT weekday d=${wd} h=${h}`);
     }
+  }
+  for (const hol of [0, 5, 114, 120, 152, 226, 358, 359]) {
+    near(at(itP, hol, 12), 0.23, 1e-9, `IT national holiday d=${hol} 12:00 is all-day F3`);
   }
   for (let h = 0; h < 24; h++) {
     const expSat = (h >= 7 && h < 23) ? 0.27 : 0.23;
@@ -1278,4 +1287,71 @@ test("compareTariffs ranks flat, TOU and dynamic contracts fairly across low/hig
   assert.ok(batComp[0].taxRefunded > 50, `significant double-tax refund captured (€${batComp[0].taxRefunded.toFixed(0)})`);
   assert.ok(batComp[0].savingVsBaseline > 20, `refund reduces annual bill vs no-refund (€${batComp[0].savingVsBaseline.toFixed(0)})`);
   assert.deepEqual(batComp[0].meta, { doubleTaxRefund: true }, "caller metadata preserved cleanly");
+});
+
+test("batteryClimate models Arrhenius hot-garage aging AND northern freezing self-heating/stress", () => {
+  assert.equal(DEFAULTS.battery_location, "indoor");
+
+  // 1. Indoor default is 100% neutral (0 climate penalty, 0 heater kWh)
+  const indoor = batteryClimate({ battery_location: "indoor", battery_kwh: 10 });
+  assert.equal(indoor.climateWearPenaltyPct, 0);
+  assert.equal(indoor.heaterKwhYear, 0);
+  near(indoor.effectiveDegradationPct, 2.0, 1e-9, "indoor preserves exact 2% base degradation");
+
+  // 2. Hot southern Spain / Seville local_temp (~12 °C winter, ~37 °C peak summer)
+  const hotTemp = new Float64Array(DAYS);
+  for (let d = 0; d < DAYS; d++) hotTemp[d] = 24 - 12 * Math.cos((2 * Math.PI * (d - 18)) / DAYS);
+  const hotGarage = batteryClimate({ battery_location: "garage", battery_kwh: 10, local_temp: hotTemp });
+  const hotOutdoor = batteryClimate({ battery_location: "outdoor", battery_kwh: 10, local_temp: hotTemp });
+  assert.ok(hotGarage.effectiveDegradationPct > 2.3, `hot garage raises degradation >2.3% (got ${hotGarage.effectiveDegradationPct.toFixed(2)}%)`);
+  assert.ok(hotOutdoor.effectiveDegradationPct > hotGarage.effectiveDegradationPct, "hot outdoor ages faster than buffered hot garage");
+  assert.equal(hotOutdoor.heaterKwhYear, 0, "hot climate uses zero freeze heater");
+
+  // 3. Cold Northern Europe / Sweden local_temp (~-10 °C winter, ~17 °C summer)
+  const coldTemp = new Float64Array(DAYS);
+  for (let d = 0; d < DAYS; d++) coldTemp[d] = 3.5 - 13.5 * Math.cos((2 * Math.PI * (d - 18)) / DAYS);
+  const coldGarage = batteryClimate({ battery_location: "garage", battery_kwh: 10, local_temp: coldTemp });
+  const coldOutdoor = batteryClimate({ battery_location: "outdoor", battery_kwh: 10, local_temp: coldTemp });
+  assert.ok(coldOutdoor.freezingDays > 100, `northern outdoor has >100 freezing days (got ${coldOutdoor.freezingDays})`);
+  assert.ok(coldOutdoor.heaterKwhYear > 150, `northern 10 kWh outdoor pack consumes >150 kWh/yr freeze heating (got ${coldOutdoor.heaterKwhYear.toFixed(0)} kWh)`);
+  assert.ok(coldOutdoor.effectiveDegradationPct > 2.5, `freezing cycles add cold-stress degradation (got ${coldOutdoor.effectiveDegradationPct.toFixed(2)}%)`);
+  assert.ok(coldGarage.heaterKwhYear < coldOutdoor.heaterKwhYear * 0.5, "buffered garage uses much less freeze heating than outdoor");
+
+  // 4. Climate flows into simulate(), projectLifetime() and batteryVerdict()
+  const baseCfg = { consumption_kwh: 4500, pv_kwp: 5, pv_existing: true, battery_kwh: 10, battery_cost_per_kwh: 450, import_price: 0.30, export_price: 0.08, local_temp: coldTemp };
+  const simIn = simulate({ ...baseCfg, battery_location: "indoor" });
+  const simOut = simulate({ ...baseCfg, battery_location: "outdoor" });
+  assert.ok(simOut.climate.heaterCostYear > 40, "winter self-heating costs money on outdoor pack");
+  assert.ok(simOut.battery.saving < simIn.battery.saving - 40, "outdoor winter heating reduces net annual battery saving");
+  const lpIn = projectLifetime({ ...baseCfg, battery_location: "indoor" });
+  const lpOut = projectLifetime({ ...baseCfg, battery_location: "outdoor" });
+  assert.ok(lpOut.battery.netValue < lpIn.battery.netValue - 500, "outdoor cold stress + heating lowers 15-yr NPV materially");
+});
+
+test("72-hour continuous blackout survival, 100% pure backup reserve, and UK IOG preset", () => {
+  // UK Intelligent Octopus Go: 23:30-05:30 @ 7p / 27p day / 15p export
+  const iog = stepPrices({ tariff: "tou", tou_schedule: "uk_octopus_iog" });
+  near(iog.imp[23 * 4 + 1], 0.27, 1e-9, "IOG 23:15 still day rate");
+  near(iog.imp[23 * 4 + 2], 0.07, 1e-9, "IOG 23:30 drops to 7p");
+  near(iog.imp[5 * 4 + 1], 0.07, 1e-9, "IOG 05:15 still 7p");
+  near(iog.imp[5 * 4 + 2], 0.27, 1e-9, "IOG 05:30 back to 27p");
+  near(iog.exp[12 * 4], 0.15, 1e-9, "IOG 15p Outgoing export");
+
+  // 72h blackout stress test: 0 kWh battery -> 0 h survived (anti-islanding), 10 kWh + 5 kWp survives 72h summer, shorter in winter
+  const noBat = simulate({ consumption_kwh: 4000, pv_kwp: 5, battery_kwh: 0, essential_load_kw: 0.4, blackout_hours: 72 });
+  assert.equal(noBat.backup.summerSurvivedHours, 0, "no battery -> anti-islanding shuts PV off");
+  assert.equal(noBat.backup.summerSurvives, false);
+  assert.equal(noBat.backup.netMonthlyCostForSecurity, 0);
+
+  const withBat = simulate({
+    consumption_kwh: 4000, pv_kwp: 5, pv_existing: true, battery_kwh: 10, battery_cost_per_kwh: 500,
+    backup_reserve_pct: 100, essential_load_kw: 0.4, blackout_hours: 72,
+  });
+  assert.equal(withBat.backup.reservePct, 100, "pure backup storage supports 100% reserve");
+  assert.equal(withBat.backup.summerSurvives, true, "10 kWh + 5 kWp survives full 72h summer blackout on 400 W essential load");
+  near(withBat.backup.summerSurvivedHours, 72, 1e-6);
+  assert.ok(withBat.backup.winterSurvivedHours > 20, `10 kWh survives >20h in winter blackout (got ${withBat.backup.winterSurvivedHours.toFixed(1)}h)`);
+  assert.ok(withBat.backup.winterSurvivedHours < 72, "winter blackout survival is realistically shorter than summer");
+  near(withBat.backup.winterReserveSurvivedHours, withBat.backup.winterSurvivedHours, 1e-6, "at 100% reserve, reserve survival equals full-battery survival");
+  assert.ok(withBat.backup.netMonthlyCostForSecurity > 0 && withBat.backup.netMonthlyCostForSecurity < 35, `honest net monthly security cost (€${withBat.backup.netMonthlyCostForSecurity.toFixed(2)}/mo)`);
 });
