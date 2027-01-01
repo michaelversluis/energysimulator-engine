@@ -813,3 +813,23 @@ test("DACH Fronius Solar.web (2-row [Wh] sub-header) & SMA Sunny Portal never do
   near(ms.kwhYear, imp, 1, "SMA Netzbezug only");
   near(ms.exportKwhYear, exp, 1, "SMA Netzeinspeisung only");
 });
+
+test("parseStamp: date-only, 24:00 midnight, leap day and quoted stamps", () => {
+  assert.equal(parseStamp("2026-03-01"), Date.UTC(2026, 2, 1));
+  assert.equal(parseStamp("2026-03-01T24:00"), Date.UTC(2026, 2, 2));
+  assert.equal(parseStamp("2024-02-29 06:30"), Date.UTC(2024, 1, 29, 6, 30), "leap day accepted");
+  assert.ok(Number.isNaN(parseStamp("2025-02-29 06:30")), "29 Feb in a non-leap year rejected");
+  assert.ok(Number.isNaN(parseStamp("2026-03-01 24:30")), "24:xx is only valid at exactly midnight");
+  assert.equal(parseStamp('"2026-03-01 14:15"'), Date.UTC(2026, 2, 1, 14, 15), "quoted stamp");
+  assert.equal(parseStamp("2026-03-01T14:15:00+02:00"), Date.UTC(2026, 2, 1, 14, 15), "explicit offsets stay wall-clock UTC");
+});
+
+test("decimal-comma export keeps dot thousands separators intact", () => {
+  const pad = (n) => String(n).padStart(2, "0");
+  const lines = ["Datum;Verbruik (kWh)"];
+  for (let h = 0; h < 12; h++) lines.push(`2026-01-01 ${pad(h)}:00;0.123`);
+  const m = parseCsv(lines.join("\n"));
+  assert.equal(m.interval, 60);
+  assert.equal(m.readings.length, 12);
+  assert.equal(m.readings[0].kwh, 123, '"0.123" in a decimal-comma file means 123, not 0.123');
+});

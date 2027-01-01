@@ -19,10 +19,57 @@ function validUtc(y, mo, d, h = 0, mi = 0, s = 0) {
   return t;
 }
 
+// Calendar arithmetic without Date objects: parsing 35k rows otherwise allocates
+// 35k Date instances and 35k regex match arrays just to turn a stamp into ms.
+const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+function daysInMonth(y, mo) {
+  return mo === 2 && ((y % 4 === 0 && y % 100 !== 0) || y % 400 === 0) ? 29 : DAYS_IN_MONTH[mo - 1];
+}
+// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's algorithm).
+function epochDay(y, mo, d) {
+  const yy = mo <= 2 ? y - 1 : y;
+  const era = Math.floor(yy / 400);
+  const yoe = yy - era * 400;
+  const doy = Math.floor((153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5) + d - 1;
+  const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
+  return era * 146097 + doe - 719468;
+}
+function twoDigits(s, i) {
+  const a = s.charCodeAt(i) - 48, b = s.charCodeAt(i + 1) - 48;
+  return a < 0 || a > 9 || b < 0 || b > 9 ? -1 : a * 10 + b;
+}
+function fourDigits(s, i) {
+  const hi = twoDigits(s, i), lo = twoDigits(s, i + 2);
+  return hi < 0 || lo < 0 ? -1 : hi * 100 + lo;
+}
+
 /** Parse a date-time string in the common export formats. Returns ms or NaN. */
 export function parseStamp(s, { mdFirst = false } = {}) {
   s = String(s).trim().replace(/^"|"$/g, "");
   if (!s) return NaN;
+  // Fast path: YYYY-MM-DD or YYYY-MM-DD[T ]HH:MM[:SS] with nothing else attached.
+  // Same result as the ISO regex below (it also ignores any zone suffix), but no
+  // regex, no Date.UTC and no Date round-trip for the validation.
+  {
+    const n = s.length;
+    if (n === 10 || n === 16 || n === 19) {
+      const c4 = s.charCodeAt(4);
+      if ((c4 === 45 || c4 === 47 || c4 === 46) && s.charCodeAt(7) === c4) {
+        const y = fourDigits(s, 0), mo = twoDigits(s, 5), d = twoDigits(s, 8);
+        let h = 0, mi = 0, se = 0, ok = y >= 0 && mo >= 1 && mo <= 12 && d >= 1 && d <= daysInMonth(y, Math.max(1, mo));
+        if (ok && n > 10) {
+          const sep = s.charCodeAt(10);
+          ok = (sep === 84 || sep === 32) && s.charCodeAt(13) === 58;
+          if (ok) {
+            h = twoDigits(s, 11); mi = twoDigits(s, 14);
+            if (n === 19) { ok = s.charCodeAt(16) === 58; se = twoDigits(s, 17); }
+            if (ok && (h < 0 || mi < 0 || se < 0 || h > 24 || mi > 59 || se > 59 || (h === 24 && (mi !== 0 || se !== 0)))) ok = false;
+          }
+        }
+        if (ok) return epochDay(y, mo, d) * 86400000 + ((h * 60 + mi) * 60 + se) * 1000;
+      }
+    }
+  }
   // ISO 8601 and YYYY/MM/DD or YYYY.MM.DD (with T or space, optional seconds and zone)
   let m = s.match(/^(\d{4})[-/.](\d{2})[-/.](\d{2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2}))?.*)?$/);
   if (m) return validUtc(+m[1], +m[2], +m[3], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0));
@@ -41,6 +88,34 @@ export function parseStamp(s, { mdFirst = false } = {}) {
 }
 
 function toNumber(s, decimalComma = false) {
+  // Fast path: a plain ASCII number (optional sign, one dot, optional quotes and
+  // whitespace) is by far the most common cell; skip the four regex tests + replaces.
+  if (typeof s === "string") {
+    let i = 0, j = s.length;
+    while (i < j && s.charCodeAt(i) <= 32) i++;
+    while (j > i && s.charCodeAt(j - 1) <= 32) j--;
+    if (i < j && s.charCodeAt(i) === 34) { i++; if (j > i && s.charCodeAt(j - 1) === 34) j--; }
+    if (j > i) {
+      let k = i, sep = 0, clean = true;
+      if (s.charCodeAt(k) === 45) k++;
+      for (; k < j; k++) {
+        const c = s.charCodeAt(k);
+        if (c >= 48 && c <= 57) continue;
+        if ((c === 46 || c === 44) && !sep) {
+          // Only this file's decimal mark is unambiguous: the other one may be a
+          // thousands separator ("1.234" in a decimal-comma export), so leave that to the slow path.
+          if ((c === 44) !== decimalComma) { clean = false; break; }
+          sep = c; continue;
+        }
+        clean = false; break;
+      }
+      if (clean && k > i && (k > i + 1 || s.charCodeAt(i) >= 48)) {
+        const body = s.slice(i, j);
+        const nNum = sep === 44 ? +body.replace(",", ".") : +body;
+        return Number.isFinite(nNum) ? nNum : NaN;
+      }
+    }
+  }
   s = String(s).trim().replace(/^"|"$/g, "").replace(/\s/g, "");
   if (!s) return NaN;
   // 1.234,56 (European) vs 1,234.56 (US) vs 12,5 — "0,400" is ambiguous and follows the file-level hint
@@ -52,6 +127,8 @@ function toNumber(s, decimalComma = false) {
 }
 
 function splitCsvLine(line, d) {
+  // Unquoted lines (the overwhelming majority) are exactly String#split.
+  if (line.indexOf('"') === -1) return line.split(d);
   const out = [];
   let cur = "", inQuotes = false;
   for (let i = 0; i < line.length; i++) {
@@ -523,7 +600,7 @@ function parseWideDaily(rows, delimiter) {
     }
     for (let k = 0; k < slotInfo.cols.length; k++) {
       const raw = r[slotInfo.cols[k]];
-      if (raw === undefined || !String(raw).trim()) continue;
+      if (!raw) continue; // undefined or blank cell (toNumber() rejects whitespace-only anyway)
       const v = num(raw);
       if (Number.isNaN(v) || v < 0) continue;
       const kwh = v * scale;
@@ -536,7 +613,11 @@ function parseWideDaily(rows, delimiter) {
     }
   }
 
-  const readings = [...byTime.values()].sort((a, b) => a.t - b.t);
+  const readings = [...byTime.values()];
+  // Day-by-day files are inserted in order; skip the sort when they already are.
+  let chronological = true;
+  for (let i = 1; i < readings.length; i++) if (readings[i].t < readings[i - 1].t) { chronological = false; break; }
+  if (!chronological) readings.sort((a, b) => a.t - b.t);
   if (readings.length < 10) return null;
   if (!hasExport) for (const r of readings) delete r.exp;
 
@@ -827,13 +908,19 @@ export function parseCsv(text) {
       if (Number.isNaN(t) || Number.isNaN(v)) continue;
       pts.push({ t, v });
     }
-    pts.sort((a, b) => a.t - b.t);
-    pts = pts.filter((p, i) => i === 0 || p.t !== pts[i - 1].t); // drop duplicates
+    // Most exports are already chronological; sorting is only needed when the file is out of order.
+    let ordered = true;
+    for (let i = 1; i < pts.length; i++) if (pts[i].t < pts[i - 1].t) { ordered = false; break; }
+    if (!ordered) pts.sort((a, b) => a.t - b.t);
+    // drop duplicates in place (no second array)
+    let w = 0;
+    for (let i = 0; i < pts.length; i++) if (w === 0 || pts[i].t !== pts[w - 1].t) pts[w++] = pts[i];
+    pts.length = w;
     if (pts.length < 10) throw new Error("Fewer than 10 usable readings.");
     // interval from the median gap
-    const gaps = [];
-    for (let i = 1; i < Math.min(pts.length, 2000); i++) gaps.push((pts[i].t - pts[i - 1].t) / 60000);
-    gaps.sort((a, b) => a - b);
+    const gaps = new Float64Array(Math.min(pts.length - 1, 1999));
+    for (let i = 1; i <= gaps.length; i++) gaps[i - 1] = (pts[i].t - pts[i - 1].t) / 60000;
+    gaps.sort();
     const iv = Math.round(gaps[Math.floor(gaps.length / 2)]);
     if (!(iv >= 1 && iv <= 1440)) throw new Error("Could not determine the reading interval.");
     if (!interval) interval = iv;
@@ -858,21 +945,29 @@ export function parseCsv(text) {
       let energy = unit ? unit.energy : true, k = unit ? unit.k : 1;
       if (!unit) {
         // values above 50 at the 90th percentile look like watts, not kWh per interval
-        const typical = pts.map((p) => p.v).sort((a, b) => a - b)[Math.floor(pts.length * 0.9)];
+        const sorted = new Float64Array(pts.length);
+        for (let i = 0; i < pts.length; i++) sorted[i] = pts[i].v;
+        sorted.sort();
+        const typical = sorted[Math.floor(pts.length * 0.9)];
         if (typical > 50) { energy = false; k = 0.001; warnings.push("Values look like watts; converted to kWh."); }
       }
       for (const p of pts) out.push({ t: p.t, kwh: energy ? p.v * k : (p.v * k * iv) / 60, dt: iv });
     }
-    negatives += pts.filter((p) => p.v < 0).length / pts.length;
+    let neg = 0;
+    for (const p of pts) if (p.v < 0) neg++;
+    negatives += neg / pts.length;
     return out.filter((r) => r.kwh >= 0 && r.kwh < 500);
   }
   // sum columns per timestamp
   function summed(cols) {
+    // Single column: series() is already chronological and unique, so the Map
+    // (35k inserts + 35k object copies + a second sort) is pure overhead.
+    if (cols.length === 1) return series(cols[0]);
     const by = new Map();
     for (const ci of cols) for (const r of series(ci)) {
       const o = by.get(r.t);
       if (o) { o.kwh += r.kwh; if (r.dt > o.dt) o.dt = r.dt; }
-      else by.set(r.t, { ...r });
+      else by.set(r.t, { t: r.t, kwh: r.kwh, dt: r.dt });
     }
     return [...by.values()].sort((a, b) => a.t - b.t);
   }
@@ -911,18 +1006,23 @@ export function toYear(readings, { key = "kwh", fillFrom = null } = {}) {
     // (29 Feb folded into 28 Feb; overlapping years averaged per calendar slot)
     const lastDate = new Int32Array(STEPS).fill(-2147483648);
     const slotHits = new Uint16Array(STEPS);
+    let cachedDay = -2147483648, cachedDayBase = 0; // day number → calendar-day base index
     for (const r of readings) {
       const steps = Math.max(1, Math.round(r.dt / 15));
       const per = val(r) / steps;
       for (let s = 0; s < steps; s++) {
         const ms = r.t + s * 15 * 60000;
-        const dt = new Date(ms);
-        const mo = dt.getUTCMonth();
-        const dom = mo === 1 && dt.getUTCDate() === 29 ? 28 : dt.getUTCDate();
-        const doy = MONTH_START_DAY[mo] + (dom - 1);
-        const q = dt.getUTCHours() * 4 + Math.floor(dt.getUTCMinutes() / 15);
-        const idx = doy * STEPS_PER_DAY + q;
         const absDay = Math.floor(ms / 86400000);
+        // Calendar mapping only changes once per day: 365 Date objects a year instead of 35,040.
+        if (absDay !== cachedDay) {
+          const dt = new Date(absDay * 86400000);
+          const mo = dt.getUTCMonth();
+          const dom = mo === 1 && dt.getUTCDate() === 29 ? 28 : dt.getUTCDate();
+          cachedDayBase = (MONTH_START_DAY[mo] + (dom - 1)) * STEPS_PER_DAY;
+          cachedDay = absDay;
+        }
+        const q = Math.floor((ms - absDay * 86400000) / 900000);
+        const idx = cachedDayBase + q;
         if (lastDate[idx] !== absDay) { lastDate[idx] = absDay; slotHits[idx]++; }
         out[idx] += per;
       }
