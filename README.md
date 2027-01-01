@@ -6,8 +6,8 @@ Is a home battery worth it? This engine answers that with a full year of 15-minu
 your use, your roof, your prices. It is the engine behind [energysimulator.eu](https://energysimulator.eu).
 
 - Plain JavaScript modules. No dependencies, no network calls, works in browsers and in Node.
-- Works with a yearly total or with a smart-meter export (generic CSV, HomeWizard/P1, Fluvius BE, e-distribuzione IT / wide daily matrix, NEM12 AU, Green Button XML US/CA, Octopus UK/EU), plus optional heat pump, EV, V2H, electric boiler, AC or other extra loads.
-- One price, day/night, multi-window Time-of-Use (TOU) or real 2025 hourly wholesale prices across 20 countries.
+- Works with a yearly total or with a smart-meter export (generic CSV, HomeWizard/P1 NL, Fluvius BE, e-distribuzione IT / wide daily matrix, Fingrid FI, Enedis Linky FR, ČEZ/EG.D CZ, E-REDES PT, Moj Elektro SI, Wiener Netze AT, Tibber/Discovergy/Fronius/SMA DACH, NEM12 AU, Green Button XML US/CA, Octopus UK/EU), plus optional heat pump, EV, V2H, electric boiler, AC or other extra loads.
+- One price, day/night, multi-window Time-of-Use (TOU) or real 2026 hourly wholesale prices across 22 countries.
 - Says "no" when a battery does not earn itself back.
 
 ## Free for everyone
@@ -57,7 +57,7 @@ import { parseCsv, toYear, importMeterCsv, importMeterCsvs, validateMeterFiles }
 ```
 *(Pass multiple monthly exports—such as 12 Italian e-distribuzione monthly CSVs—to `importMeterCsvs(texts)` to merge and deduplicate chronologically with built-in file count, size and binary guards.)*
 
-Hourly or quarter-hourly prices: pass `tariff: "dynamic"` and `spot_prices` (`8,760` hourly values from `data/prices/<country>.json` across 20 countries, OR native `35,040` quarter-hourly EPEX/market prices), either shifted to match your `import_price`/`export_price` averages or direct (`spot_mode: "direct"`).
+Hourly or quarter-hourly prices: pass `tariff: "dynamic"` and `spot_prices` (`8,760` hourly values from `data/prices/<country>.json` across 22 countries for full year 2026, OR native `35,040` quarter-hourly EPEX/market prices), either shifted to match your `import_price`/`export_price` averages or direct (`spot_mode: "direct"`).
 Multi-window Time-of-Use (TOU) tariffs: pass `tariff: "tou"` and `tou_schedule` — either a built-in preset key from `TOU_PRESETS` (`"uk_octopus_flux"`, `"uk_octopus_go"`, `"uk_octopus_iog"`, `"es_20td"`, `"us_ca_nem3"`, `"pt_trihoraria"`, `"pt_trihoraria_2027"`, `"it_f123"`, `"fr_hchp"`) or a custom array of `{ from, to, import, export?, days?: "all" | "weekday" | "weekend" | "saturday" | "sunday", season?: "all" | "winter" | "summer" }` windows. Window edges go down to a quarter-hour (`17.5` = 17:30), `season: "summer"` means the Daylight Saving Time days, separate `"saturday"` / `"sunday"` rules plus national public `holidays` (such as Italy's 11 ARERA F3 public holidays) model real European tariffs cleanly. Supports asymmetric peak export prices, smart EV/boiler/heat-pump shifting, and optional `battery_grid_export`.
 For southern-hemisphere countries (Australia, New Zealand, South Africa, Brazil), pass `hemisphere: "south"`.
 

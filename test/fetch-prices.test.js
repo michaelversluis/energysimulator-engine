@@ -55,8 +55,24 @@ test("Ember: UTC timestamps shift to local standard time and apply FX scaling", 
   assert.equal(sFx[0], 1.0);
 });
 
-test("only openly licensed countries are fetched (no ES, no GB)", () => {
-  assert.ok(!("ES" in SOURCES) && !("GB" in SOURCES));
+test("only openly licensed countries are fetched (no GB; ES and IE via Ember CC BY 4.0)", () => {
+  assert.ok(!("GB" in SOURCES));
+  assert.equal(SOURCES.ES.license, "CC BY 4.0");
+  assert.equal(SOURCES.IE.license, "CC BY 4.0");
+});
+
+test("yearSeries preserves previous-day diurnal curve across multi-hour missing-day gaps", () => {
+  const first = Math.floor(Date.UTC(2026, 0, 1) / 3_600_000) - 1;
+  const sums = new Map();
+  // Day 0 has distinct hourly prices (0..23 EUR/MWh); Day 1 is completely missing; Day 2 resumes
+  for (let h = 0; h < 24; h++) sums.set(first + h, [(h + 10) * 10, 1]);
+  for (let h = 48; h < 72; h++) sums.set(first + h, [99, 1]);
+  const s = yearSeries(sums, 2026, 1);
+  assert.equal(s[24], s[23], "first 2 missing hours carry forward previous hour");
+  assert.equal(s[25], s[23]);
+  assert.equal(s[26], s[2], "from 3rd missing hour onward, copies same hour 24h earlier");
+  assert.equal(s[36], s[12], "noon of missing day matches previous day noon");
+  assert.equal(s[48], 0.099, "resumes real data cleanly on day 2");
 });
 
 test("every dynamic country has a full year with timezone, source, licence and credit", () => {

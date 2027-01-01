@@ -566,3 +566,250 @@ test("multi-file security guards enforce file count, size, extension and binary 
   const sixteen = Array.from({ length: METER_LIMITS.maxFiles + 1 }, () => "timestamp,kwh\n2025-01-01 00:00,0.1");
   assert.throws(() => importMeterCsvs(sixteen), /Too many files/);
 });
+
+// ---- Issue #14: European DSO smart-meter CSV parsers -------------------------------------
+
+test("Finland Fingrid Datahub CSV (preamble, Finnish columns, unit column & pivoted Kulutus/Ylijäämä)", () => {
+  const from = Date.UTC(2026, 0, 1);
+  // 1. Standard single-direction Fingrid Datahub 15-min CSV with preamble + Yksikkö column
+  const lines = [
+    "Käyttöpaikka;000000000000000000",
+    "Aikaväli;2026-01-01 - 2026-12-31",
+    "Alkuaika;Määrä;Yksikkö;Tila",
+  ];
+  for (let d = 0; d < 365; d++) for (let m = 0; m < 1440; m += 15) {
+    const dt = new Date(from + d * 86400000 + m * 60000);
+    const ts = `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())}T${pad(dt.getUTCHours())}:${pad(dt.getUTCMinutes())}:00Z`;
+    lines.push(`${ts};0,120;kWh;Mitattu`);
+  }
+  const m1 = importMeterCsv(lines.join("\n"));
+  assert.equal(m1.format, "fingrid");
+  assert.equal(m1.interval, 15);
+  assert.equal(m1.mode, "full");
+  near(m1.kwhYear, 365 * 96 * 0.12, 0.5, "Fingrid single-direction annual kWh");
+
+  // 2. Pivoted Fingrid Datahub CSV with Suunta = Kulutus / Ylijäämä
+  const piv = ["Alkuaika;Suunta;Määrä;Yksikkö;Tila"];
+  for (let d = 0; d < 30; d++) for (let h = 0; h < 24; h++) {
+    const dt = new Date(from + d * 86400000 + h * 3600000);
+    const ts = `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())}T${pad(dt.getUTCHours())}:00:00Z`;
+    piv.push(`${ts};Kulutus;0,500;kWh;OK`);
+    if (h >= 11 && h < 15) piv.push(`${ts};Ylijäämä;0,800;kWh;OK`);
+  }
+  const p2 = parseCsv(piv.join("\n"));
+  assert.equal(p2.format, "fingrid");
+  assert.equal(p2.hasExport, true);
+  assert.equal(p2.interval, 60);
+  near(p2.readings.reduce((a, r) => a + r.kwh, 0), 30 * 24 * 0.5, 0.01, "Fingrid Kulutus");
+  near(p2.readings.reduce((a, r) => a + (r.exp || 0), 0), 30 * 4 * 0.8, 0.01, "Fingrid Ylijäämä");
+});
+
+test("France Enedis Linky CSV (preamble Unité;W, Horodate;Valeur 30-min power even under 50 W)", () => {
+  const from = Date.UTC(2026, 0, 1);
+  // Low-wattage home (40 W night, 80 W day) verifies preamble "Unité;W" is honoured instead of misreading as kWh
+  const lines = [
+    "Identifiant PRM;00000000000000",
+    "Type de données;Courbe de charge",
+    "Date de début;01/01/2026",
+    "Unité;W",
+    "Horodate;Valeur",
+  ];
+  let expectedKwh = 0;
+  for (let d = 0; d < 365; d++) for (let m = 0; m < 1440; m += 30) {
+    const dt = new Date(from + d * 86400000 + m * 60000);
+    const ts = `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())}T${pad(dt.getUTCHours())}:${pad(dt.getUTCMinutes())}:00+01:00`;
+    const watts = m >= 1020 && m < 1320 ? 1200 : 40;
+    expectedKwh += (watts / 1000) * 0.5;
+    lines.push(`${ts};${watts}`);
+  }
+  const m = importMeterCsv(lines.join("\n"));
+  assert.equal(m.format, "enedis");
+  assert.equal(m.interval, 30);
+  assert.equal(m.mode, "full");
+  near(m.kwhYear, expectedKwh, 1, "Enedis Linky 30-min W -> kWh exact");
+});
+
+test("Czechia ČEZ / EG.D / PRE 15-min CSV (Datum;Čas od;Čas do;Odběr [kWh];Dodávka [kWh])", () => {
+  const from = Date.UTC(2026, 0, 1);
+  const lines = ["Datum;Čas od;Čas do;Odběr [kWh];Dodávka [kWh];Stav"];
+  let imp = 0, exp = 0;
+  for (let d = 0; d < 365; d++) for (let m = 0; m < 1440; m += 15) {
+    const dt1 = new Date(from + d * 86400000 + m * 60000);
+    const dt2 = new Date(dt1.getTime() + 15 * 60000);
+    const dStr = `${pad(dt1.getUTCDate())}.${pad(dt1.getUTCMonth() + 1)}.${dt1.getUTCFullYear()}`;
+    const t1 = `${pad(dt1.getUTCHours())}:${pad(dt1.getUTCMinutes())}`;
+    const t2 = `${pad(dt2.getUTCHours())}:${pad(dt2.getUTCMinutes())}`;
+    const h = m / 60;
+    const iVal = 0.11, eVal = h >= 11 && h < 15 ? 0.35 : 0;
+    imp += iVal; exp += eVal;
+    lines.push(`${dStr};${t1};${t2};${iVal.toFixed(3).replace(".", ",")};${eVal.toFixed(3).replace(".", ",")};OK`);
+  }
+  const m = importMeterCsv(lines.join("\n"));
+  assert.equal(m.format, "cez");
+  assert.equal(m.interval, 15);
+  assert.equal(m.mode, "full");
+  near(m.kwhYear, imp, 1, "ČEZ Odběr import");
+  near(m.exportKwhYear, exp, 1, "ČEZ Dodávka export");
+});
+
+test("Portugal E-REDES 15-min CSV (preamble, YYYY/MM/DD + Hora, average power kW -> kWh + Excedente)", () => {
+  const from = Date.UTC(2026, 0, 1);
+  const lines = [
+    "CPE;PT000200000000000000XX",
+    "Período;2026/01/01 - 2026/12/31",
+    "Data;Hora;Consumo Registado (kW);Excedente (kW);Estado",
+  ];
+  let imp = 0, exp = 0;
+  for (let d = 0; d < 365; d++) for (let m = 0; m < 1440; m += 15) {
+    const dt = new Date(from + d * 86400000 + m * 60000);
+    const dStr = `${dt.getUTCFullYear()}/${pad(dt.getUTCMonth() + 1)}/${pad(dt.getUTCDate())}`;
+    const tStr = `${pad(dt.getUTCHours())}:${pad(dt.getUTCMinutes())}`;
+    const h = m / 60;
+    const kwImp = 0.4, kwExp = h >= 11 && h < 15 ? 1.6 : 0;
+    imp += kwImp * 0.25; exp += kwExp * 0.25;
+    lines.push(`${dStr};${tStr};${kwImp.toFixed(3).replace(".", ",")};${kwExp.toFixed(3).replace(".", ",")};Real`);
+  }
+  const m = importMeterCsv(lines.join("\n"));
+  assert.equal(m.format, "eredes");
+  assert.equal(m.interval, 15);
+  assert.equal(m.mode, "full");
+  near(m.kwhYear, imp, 1, "E-REDES kW -> kWh import");
+  near(m.exportKwhYear, exp, 1, "E-REDES Excedente kW -> kWh export");
+});
+
+test("Slovenia Moj Elektro 15-min CSV (A+/A- kWh preferred over P+ kW, R+ kvarh skipped, zero peak flattening)", () => {
+  const from = Date.UTC(2026, 0, 1);
+  const lines = [
+    "Časovna značka;Prejeta delovna energija A+ (kWh);Oddana delovna energija A- (kWh);Prejeta delovna moč P+ (kW);Prejeta jalova energija R+ (kvarh)",
+  ];
+  let imp = 0, exp = 0;
+  for (let d = 0; d < 365; d++) for (let m = 0; m < 1440; m += 15) {
+    const dt = new Date(from + d * 86400000 + m * 60000);
+    const ts = `${pad(dt.getUTCDate())}.${pad(dt.getUTCMonth() + 1)}.${dt.getUTCFullYear()} ${pad(dt.getUTCHours())}:${pad(dt.getUTCMinutes())}`;
+    const h = m / 60;
+    const aPlus = 0.15, aMinus = h >= 11 && h < 15 ? 0.40 : 0;
+    imp += aPlus; exp += aMinus;
+    lines.push(`${ts};${aPlus.toFixed(3).replace(".", ",")};${aMinus.toFixed(3).replace(".", ",")};${(aPlus * 4).toFixed(3).replace(".", ",")};0,999`);
+  }
+  const m = importMeterCsv(lines.join("\n"), { capacityTariff: 40 });
+  assert.equal(m.format, "mojelektro");
+  assert.equal(m.interval, 15);
+  assert.equal(m.peaksFlattened, false, "15-min Moj Elektro keeps true omrežnina peaks");
+  assert.equal(m.warnings.length, 0);
+  near(m.kwhYear, imp, 1, "Moj Elektro A+ import (not double-counted with P+ kW)");
+  near(m.exportKwhYear, exp, 1, "Moj Elektro A- export");
+});
+
+// ---- Issue #15: DACH smart-meter & inverter CSV presets ----------------------------------
+
+test("Austria Wiener Netze 15-min CSV (Zählpunkt preamble, Datum von;Datum bis, Verbrauch & Einspeisung)", () => {
+  const from = Date.UTC(2026, 0, 1);
+  const lines = [
+    "Zählpunkt;AT0010000000000000001000000000000",
+    "Datum von;Datum bis;Wirkenergie Bezug [kWh];Wirkenergie Einspeisung [kWh];Qualität",
+  ];
+  let imp = 0, exp = 0;
+  for (let d = 0; d < 365; d++) for (let m = 0; m < 1440; m += 15) {
+    const dt1 = new Date(from + d * 86400000 + m * 60000);
+    const dt2 = new Date(dt1.getTime() + 15 * 60000);
+    const fmt = (dt) => `${pad(dt.getUTCDate())}.${pad(dt.getUTCMonth() + 1)}.${dt.getUTCFullYear()} ${pad(dt.getUTCHours())}:${pad(dt.getUTCMinutes())}`;
+    const h = m / 60;
+    const iVal = 0.12, eVal = h >= 10 && h < 15 ? 0.30 : 0;
+    imp += iVal; exp += eVal;
+    lines.push(`${fmt(dt1)};${fmt(dt2)};${iVal.toFixed(3).replace(".", ",")};${eVal.toFixed(3).replace(".", ",")};VAL`);
+  }
+  const m = importMeterCsv(lines.join("\n"));
+  assert.equal(m.format, "wiener-netze");
+  assert.equal(m.interval, 15);
+  assert.equal(m.mode, "full");
+  near(m.kwhYear, imp, 1, "Wiener Netze Bezug");
+  near(m.exportKwhYear, exp, 1, "Wiener Netze Einspeisung");
+});
+
+test("Germany Tibber hourly CSV & Discovergy/Inexogy OBIS 1.8.0/2.8.0 (dedupes sub-registers)", () => {
+  const from = Date.UTC(2026, 0, 1);
+  // 1. Tibber CSV: ignores cost, unitPrice, currency
+  const tib = ["from,to,consumption,cost,unitPrice,currency"];
+  let tibTot = 0;
+  for (let d = 0; d < 365; d++) for (let h = 0; h < 24; h++) {
+    const dt1 = new Date(from + d * 86400000 + h * 3600000);
+    const dt2 = new Date(dt1.getTime() + 3600000);
+    const fmt = (dt) => `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())}T${pad(dt.getUTCHours())}:00:00+01:00`;
+    const kwh = 0.45;
+    tibTot += kwh;
+    tib.push(`${fmt(dt1)},${fmt(dt2)},${kwh.toFixed(3)},0.145,0.322,EUR`);
+  }
+  const mt = importMeterCsv(tib.join("\n"));
+  assert.equal(mt.format, "tibber");
+  assert.equal(mt.interval, 60);
+  near(mt.kwhYear, tibTot, 1, "Tibber consumption exact");
+
+  // 2. Discovergy/Inexogy OBIS cumulative 1.8.0 + 1.8.1 + 1.8.2 + 2.8.0 (must use 1.8.0, not sum 1.8.0+1.8.1+1.8.2)
+  const disc = ["Zeitstempel;1.8.0 [kWh];1.8.1 [kWh];1.8.2 [kWh];2.8.0 [kWh];Leistung [W]"];
+  let cTot = 1000, cHt = 600, cNt = 400, cExp = 200;
+  for (let d = 0; d < 365; d++) for (let m = 0; m < 1440; m += 15) {
+    const dt = new Date(from + d * 86400000 + m * 60000);
+    const ts = `${pad(dt.getUTCDate())}.${pad(dt.getUTCMonth() + 1)}.${dt.getUTCFullYear()} ${pad(dt.getUTCHours())}:${pad(dt.getUTCMinutes())}`;
+    disc.push(`${ts};${cTot.toFixed(3).replace(".", ",")};${cHt.toFixed(3).replace(".", ",")};${cNt.toFixed(3).replace(".", ",")};${cExp.toFixed(3).replace(".", ",")};400`);
+    const inc = 0.10;
+    cTot += inc;
+    if (m >= 420 && m < 1320) cHt += inc; else cNt += inc;
+    if (m >= 660 && m < 900) cExp += 0.25;
+  }
+  const md = importMeterCsv(disc.join("\n"));
+  assert.equal(md.format, "discovergy");
+  assert.equal(md.columns.value, "1.8.0 [kWh]");
+  assert.equal(md.columns.export, "2.8.0 [kWh]");
+  near(md.kwhYear, 365 * 96 * 0.10, 1, "OBIS 1.8.0 not double-counted with 1.8.1/1.8.2 or Leistung");
+  near(md.exportKwhYear, 365 * 16 * 0.25, 1, "OBIS 2.8.0 export exact");
+});
+
+test("DACH Fronius Solar.web (2-row [Wh] sub-header) & SMA Sunny Portal never double-count PV or Gesamtverbrauch", () => {
+  const from = Date.UTC(2026, 0, 1);
+  // 1. Fronius Solar.web 2-row header with units row "[Wh]"
+  const fronius = [
+    "Datum und Uhrzeit;Energie vom Netz;Energie ins Netz;PV Produktion;Direkt verbraucht;Gesamtverbrauch",
+    "[dd.MM.yyyy HH:mm];[Wh];[Wh];[Wh];[Wh];[Wh]",
+  ];
+  let imp = 0, exp = 0;
+  for (let d = 0; d < 365; d++) for (let m = 0; m < 1440; m += 15) {
+    const dt = new Date(from + d * 86400000 + m * 60000);
+    const ts = `${pad(dt.getUTCDate())}.${pad(dt.getUTCMonth() + 1)}.${dt.getUTCFullYear()} ${pad(dt.getUTCHours())}:${pad(dt.getUTCMinutes())}`;
+    const h = m / 60;
+    const fromGridWh = h >= 10 && h < 15 ? 0 : 120;
+    const toGridWh = h >= 10 && h < 15 ? 450 : 0;
+    const pvWh = h >= 10 && h < 15 ? 600 : 0;
+    const directWh = h >= 10 && h < 15 ? 150 : 0;
+    const totalUseWh = fromGridWh + directWh;
+    imp += fromGridWh / 1000;
+    exp += toGridWh / 1000;
+    fronius.push(`${ts};${fromGridWh};${toGridWh};${pvWh};${directWh};${totalUseWh}`);
+  }
+  const mf = importMeterCsv(fronius.join("\n"));
+  assert.equal(mf.format, "fronius");
+  assert.equal(mf.columns.value, "Energie vom Netz [Wh]");
+  assert.equal(mf.columns.export, "Energie ins Netz [Wh]");
+  near(mf.kwhYear, imp, 1, "Fronius grid import only (Wh -> kWh, excludes Gesamtverbrauch & Direkt verbraucht)");
+  near(mf.exportKwhYear, exp, 1, "Fronius grid export only (excludes PV Produktion)");
+
+  // 2. SMA Sunny Portal with preamble + PV-Erzeugung + Eigenverbrauch + Gesamtverbrauch + Batterieladung
+  const sma = [
+    "SMA Sunny Portal Export",
+    "Anlage;Musterhaus",
+    "Zeitstempel;Netzbezug [kWh];Netzeinspeisung [kWh];PV-Erzeugung [kWh];Eigenverbrauch [kWh];Gesamtverbrauch [kWh];Batterieladung [kWh]",
+  ];
+  for (let d = 0; d < 365; d++) for (let m = 0; m < 1440; m += 15) {
+    const dt = new Date(from + d * 86400000 + m * 60000);
+    const ts = `${pad(dt.getUTCDate())}.${pad(dt.getUTCMonth() + 1)}.${dt.getUTCFullYear()} ${pad(dt.getUTCHours())}:${pad(dt.getUTCMinutes())}`;
+    const h = m / 60;
+    const fg = h >= 10 && h < 15 ? 0 : 0.12;
+    const tg = h >= 10 && h < 15 ? 0.45 : 0;
+    sma.push(`${ts};${fg.toFixed(3).replace(".", ",")};${tg.toFixed(3).replace(".", ",")};0,600;0,150;0,270;0,100`);
+  }
+  const ms = importMeterCsv(sma.join("\n"));
+  assert.equal(ms.format, "sma");
+  assert.equal(ms.columns.value, "Netzbezug [kWh]");
+  assert.equal(ms.columns.export, "Netzeinspeisung [kWh]");
+  near(ms.kwhYear, imp, 1, "SMA Netzbezug only");
+  near(ms.exportKwhYear, exp, 1, "SMA Netzeinspeisung only");
+});

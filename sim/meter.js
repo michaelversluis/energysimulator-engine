@@ -1,8 +1,9 @@
 // Smart-meter file parser: turns a CSV or Green Button XML export (15-min,
 // 30-min or hourly readings; energy or power; interval or cumulative meter
-// readings; HomeWizard/P1, Fluvius BE, e-distribuzione IT / wide daily matrix,
-// NEM12 AU, Green Button XML US/CA, Octopus UK/EU) into a full-year load array
-// of 35,040 quarter-hour kWh values.
+// readings; HomeWizard/P1 NL, Fluvius BE, e-distribuzione IT / wide daily matrix,
+// Fingrid FI, Enedis Linky FR, ČEZ/EG.D CZ, E-REDES PT, Moj Elektro SI,
+// DACH Wiener Netze/Tibber/Discovergy/Fronius/SMA, NEM12 AU, Green Button XML
+// US/CA, Octopus UK/EU) into a full-year load array of 35,040 quarter-hour kWh values.
 // Pure functions, runs in the browser; the file never leaves the device.
 import { STEPS_PER_DAY, DAYS } from "./engine.js";
 
@@ -22,8 +23,8 @@ function validUtc(y, mo, d, h = 0, mi = 0, s = 0) {
 export function parseStamp(s, { mdFirst = false } = {}) {
   s = String(s).trim().replace(/^"|"$/g, "");
   if (!s) return NaN;
-  // ISO 8601 (with T or space, optional seconds and zone)
-  let m = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2}))?.*)?$/);
+  // ISO 8601 and YYYY/MM/DD or YYYY.MM.DD (with T or space, optional seconds and zone)
+  let m = s.match(/^(\d{4})[-/.](\d{2})[-/.](\d{2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2}))?.*)?$/);
   if (m) return validUtc(+m[1], +m[2], +m[3], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0));
   // European (dd-mm-yyyy) or US (mm/dd/yyyy when mdFirst is true)
   m = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})(?:[T ,]+(\d{1,2}):(\d{2})(?::(\d{2}))?.*)?$/);
@@ -78,10 +79,12 @@ function splitCsvLine(line, d) {
 
 function detectDelimiter(lines) {
   const cands = [";", ",", "\t", "|"];
+  // Inspect past short metadata preambles (e.g. Enedis/Wiener Netze/Fingrid/E-REDES) when file has >= 15 rows
+  const slice = lines.length >= 15 ? lines.slice(Math.min(5, lines.length - 10), Math.min(lines.length, 45)) : lines.slice(0, 20);
   let best = ",", bestScore = -1;
   for (const d of cands) {
-    const counts = lines.slice(0, 20).map((l) => splitCsvLine(l, d).length);
-    const mode = counts.sort((a, b) => a - b)[Math.floor(counts.length / 2)];
+    const counts = slice.map((l) => splitCsvLine(l, d).length);
+    const mode = counts.slice().sort((a, b) => a - b)[Math.floor(counts.length / 2)];
     const score = mode > 1 ? mode * 10 - counts.filter((c) => c !== mode).length : -1;
     if (score > bestScore) { bestScore = score; best = d; }
   }
@@ -90,11 +93,11 @@ function detectDelimiter(lines) {
 
 function unitFactor(header) {
   const h = (header || "").toLowerCase();
-  if (/\bmwh\b/.test(h)) return { energy: true, k: 1000 };
-  if (/\bkwh\b/.test(h)) return { energy: true, k: 1 };
-  if (/\bwh\b/.test(h)) return { energy: true, k: 0.001 };
-  if (/\bkw\b/.test(h)) return { energy: false, k: 1 };
-  if (/\bw\b/.test(h) || /watt/.test(h)) return { energy: false, k: 0.001 };
+  if (/(?:^|[\s(\[/])mwh(?:$|[\s)\]/.,;:])/.test(h) || /\bmwh\b/.test(h)) return { energy: true, k: 1000 };
+  if (/(?:^|[\s(\[/])kwh(?:$|[\s)\]/.,;:])/.test(h) || /\bkwh\b/.test(h)) return { energy: true, k: 1 };
+  if (/(?:^|[\s(\[/])wh(?:$|[\s)\]/.,;:])/.test(h) || /\bwh\b/.test(h)) return { energy: true, k: 0.001 };
+  if (/(?:^|[\s(\[/])kw(?:$|[\s)\]/.,;:])/.test(h) || /\bkw\b/.test(h)) return { energy: false, k: 1 };
+  if (/(?:^|[\s(\[/])w(?:$|[\s)\]/.,;:])/.test(h) || /\bw\b/.test(h) || /watt/.test(h)) return { energy: false, k: 0.001 };
   return null; // unknown: decide from magnitudes
 }
 
@@ -258,52 +261,67 @@ function parseGreenButtonXml(text) {
   };
 }
 
-/** Parse Belgian Fluvius pivoted CSV (Register = Afname Dag/Nacht, Injectie Dag/Nacht; Volume). */
-function parseFluvius(header, body, num) {
+/** Parse pivoted long-format CSVs: Belgian Fluvius (Register = Afname/Injectie),
+ *  Finnish Fingrid Datahub (Suunta/Tyyppi = Kulutus/Ylijäämä/Tuotanto), and DACH pivoted OBIS (1.8.x/2.8.x). */
+function parsePivotedMeter(header, body, num, preambleUnit = null) {
   const findCol = (re) => header.findIndex((h) => re.test(h));
-  const regCol = findCol(/register|telwerk/i);
-  const volCol = findCol(/volume|waarde|value|hoeveelheid/i);
+  const regCol = findCol(/register|telwerk|obis|richtung|suunta|mittauslaji|tyyppi|direction|kanal|channel/i);
+  const volCol = findCol(/volume|waarde|value|hoeveelheid|m[aä][aä]r[aä]|maara|wert|messwert|quantity|energie|energy|verbrauch|bezug/i);
   if (regCol < 0 || volCol < 0) return null;
   const sample = body.slice(0, 80);
-  const looksFluvius = sample.some((r) => /afname|injectie|pr[eé]l[eè]vement|injection/i.test(r[regCol] || ""));
-  if (!looksFluvius) return null;
+  const isFluvius = sample.some((r) => /afname|injectie|pr[eé]l[eè]vement|injection/i.test(r[regCol] || ""));
+  const isFingrid = !isFluvius && sample.some((r) => /kulutus|ylij[aä][aä]m[aä]|tuotanto|surplus/i.test(r[regCol] || ""));
+  const isObisPivot = !isFluvius && !isFingrid && sample.some((r) => /\b1\.8\.[012]\b|\b2\.8\.[012]\b|\bbezug\b|\beinspeis/i.test(r[regCol] || ""));
+  if (!isFluvius && !isFingrid && !isObisPivot) return null;
 
-  const dateCol = findCol(/van.*dat|start.*dat|^datum$|^date$/i);
-  const timeCol = findCol(/van.*tijd|start.*tijd|^tijd|^heure/i);
-  const typeCol = findCol(/metertype|energie|energy/i);
-  const unitCol = findCol(/eenheid|unit/i);
+  const dateCol = findCol(/van.*dat|start.*dat|alkuaika|datum.*von|zeitpunkt|zeitstempel|^datum$|^date$|^time/i);
+  const timeCol = findCol(/van.*tijd|start.*tijd|zeit.*von|^tijd|^heure|^zeit$|^uhrzeit$/i);
+  const typeCol = findCol(/metertype|energieart|energietype|commodity/i);
+  const unitCol = findCol(/eenheid|einheit|unit[eé]?|yksikk[oö]|enota/i);
   const dCol = dateCol >= 0 ? dateCol : 0;
+  const hdrUnit = unitFactor(header[volCol]) || preambleUnit;
 
   const byTime = new Map();
   let hasExport = false;
   for (const r of body) {
-    if (typeCol >= 0 && /gas|aardgas/i.test(r[typeCol] || "")) continue;
-    const unitTxt = unitCol >= 0 ? (r[unitCol] || "").trim().toLowerCase() : "kwh";
-    if (/m3|m³/.test(unitTxt)) continue;
-    const scale = unitTxt === "wh" ? 0.001 : unitTxt === "mwh" ? 1000 : 1;
+    if (typeCol >= 0 && /gas|aardgas|wasser|water/i.test(r[typeCol] || "")) continue;
+    const reg = (r[regCol] || "").toLowerCase();
+    if (/3\.8\.|4\.8\.|reakti|reatti|jalova|varh|kvar|gas/.test(reg)) continue;
+    const unitTxt = unitCol >= 0 ? (r[unitCol] || "").trim().toLowerCase() : "";
+    if (/m3|m³|varh|kvar/.test(unitTxt)) continue;
+    const u = unitTxt ? unitFactor(unitTxt) : hdrUnit;
     const stampStr = timeCol >= 0 && timeCol !== dCol ? `${r[dCol]} ${r[timeCol]}` : r[dCol];
     const t = parseStamp(stampStr, { mdFirst: false });
     const v = num(r[volCol]);
     if (Number.isNaN(t) || Number.isNaN(v) || v < 0) continue;
-    const kwh = v * scale;
-    if (kwh >= 500) continue;
-    const reg = (r[regCol] || "").toLowerCase();
-    const isExp = /inject|terug|export/.test(reg);
-    const isImp = /afname|pr[eé]l[eè]v|import|verbruik/.test(reg);
+    const isExp = /inject|terug|export|ylij[aä][aä]m[aä]|tuotanto|surplus|einspeis|lieferung|\b2\.8\.[012]\b/.test(reg);
+    const isImp = /afname|pr[eé]l[eè]v|import|verbruik|kulutus|consumption|bezug|verbrauch|\b1\.8\.[012]\b/.test(reg);
     if (!isExp && !isImp) continue;
     let o = byTime.get(t);
-    if (!o) { o = { t, kwh: 0, exp: 0, dt: 15 }; byTime.set(t, o); }
-    if (isExp) { o.exp += kwh; if (kwh > 0) hasExport = true; }
-    else o.kwh += kwh;
+    if (!o) { o = { t, kwh: 0, exp: 0, dt: 15, _u: u }; byTime.set(t, o); }
+    const valScaled = u ? (u.energy ? v * u.k : v * u.k) : v;
+    if (isExp) { o.exp += valScaled; if (valScaled > 0) hasExport = true; }
+    else o.kwh += valScaled;
   }
   const readings = [...byTime.values()].sort((a, b) => a.t - b.t);
-  if (readings.length < 10) throw new Error("Fluvius CSV contains fewer than 10 usable electricity readings.");
+  const label = isFluvius ? "Fluvius" : isFingrid ? "Fingrid" : "OBIS";
+  if (readings.length < 10) throw new Error(`${label} CSV contains fewer than 10 usable electricity readings.`);
   const interval = medianInterval(readings, 15);
-  for (const r of readings) r.dt = interval;
-  if (!hasExport) for (const r of readings) delete r.exp;
+  const cleaned = [];
+  for (const r of readings) {
+    const u = r._u;
+    delete r._u;
+    if (u && !u.energy) { r.kwh = (r.kwh * interval) / 60; r.exp = (r.exp * interval) / 60; }
+    r.dt = interval;
+    if (r.kwh >= 0 && r.kwh < 500 && r.exp >= 0 && r.exp < 500) cleaned.push(r);
+  }
+  if (!hasExport) for (const r of cleaned) delete r.exp;
+  const format = isFluvius ? "fluvius" : isFingrid ? "fingrid" : "obis-pivoted";
+  const impName = isFluvius ? "Fluvius Afname" : isFingrid ? "Fingrid Kulutus" : "OBIS Import";
+  const expName = isFluvius ? "Fluvius Injectie" : isFingrid ? "Fingrid Ylijäämä" : "OBIS Export";
   return {
-    readings, interval, hasExport, multi: true, format: "fluvius",
-    columns: { time: header[dCol] || "Fluvius", value: "Fluvius Afname", ...(hasExport ? { export: "Fluvius Injectie" } : {}) },
+    readings: cleaned, interval, hasExport, multi: true, format,
+    columns: { time: header[dCol] || label, value: impName, ...(hasExport ? { export: expName } : {}) },
     warnings: [],
   };
 }
@@ -583,6 +601,131 @@ export function validateMeterFiles(files) {
   return list;
 }
 
+function isDataLikeRow(row) {
+  if (!row || row.length < 2) return false;
+  let hasStamp = false, hasNum = false;
+  for (let i = 0; i < row.length; i++) {
+    const c = String(row[i] ?? "").trim().replace(/^"|"$/g, "");
+    if (!c) continue;
+    if (!hasStamp && (!Number.isNaN(parseStamp(c)) || !Number.isNaN(parseStamp(c, { mdFirst: true })))) {
+      hasStamp = true;
+    } else if (!hasNum && (!Number.isNaN(toNumber(c, true)) || !Number.isNaN(toNumber(c, false)))) {
+      hasNum = true;
+    }
+  }
+  return hasStamp && hasNum;
+}
+
+function isUnitsSubHeader(row) {
+  if (!row || row.length < 2) return false;
+  let unitCells = 0, nonEmpty = 0;
+  for (const raw of row) {
+    const c = String(raw ?? "").trim().replace(/^"|"$/g, "");
+    if (!c) continue;
+    nonEmpty++;
+    if (/^[\[\(]?(?:k?wh|mwh|k?w|k?varh|v|a|%|°c|dd\.mm\.yyyy.*|yyyy-mm-dd.*|hh:mm.*|date.*|time.*)[\]\)]?$/i.test(c)) unitCells++;
+  }
+  return nonEmpty >= 2 && unitCells >= Math.ceil(nonEmpty * 0.6) && row.some((c) => unitFactor(String(c || "")) !== null);
+}
+
+function findTableHeader(rows) {
+  const maxScan = Math.min(30, rows.length - 1);
+  let firstDataIdx = -1;
+  for (let i = 0; i < maxScan; i++) {
+    if (isDataLikeRow(rows[i]) && (i + 1 >= rows.length || isDataLikeRow(rows[i + 1]) || (i + 2 < rows.length && isDataLikeRow(rows[i + 2])))) {
+      firstDataIdx = i;
+      break;
+    }
+  }
+  if (firstDataIdx < 0) {
+    // Fallback to original first non-numeric/non-date row scan (handles garbage & edge files)
+    let headerIdx = -1;
+    for (let i = 0; i < Math.min(5, rows.length); i++) {
+      if (rows[i].some((c) => Number.isNaN(toNumber(c, true)) && Number.isNaN(toNumber(c, false)) && Number.isNaN(parseStamp(c)) && Number.isNaN(parseStamp(c, { mdFirst: true })))) {
+        headerIdx = i;
+        break;
+      }
+    }
+    return {
+      header: headerIdx >= 0 ? rows[headerIdx].map((c) => c.trim().replace(/^"|"$/g, "")) : [],
+      body: rows.slice(headerIdx + 1).filter((r) => r.length >= 2),
+      preamble: [],
+      preambleUnit: null,
+    };
+  }
+  if (firstDataIdx === 0) {
+    return { header: [], body: rows.filter((r) => r.length >= 2), preamble: [], preambleUnit: null };
+  }
+  let hdrIdx = firstDataIdx - 1;
+  let header = rows[hdrIdx].map((c) => c.trim().replace(/^"|"$/g, ""));
+  // Merge Fronius Solar.web / SMA Sunny Portal 2-row units sub-header (e.g. "[dd.MM.yyyy HH:mm];[Wh];[Wh]")
+  if (hdrIdx >= 1 && isUnitsSubHeader(rows[hdrIdx])) {
+    const names = rows[hdrIdx - 1].map((c) => c.trim().replace(/^"|"$/g, ""));
+    const units = header;
+    header = names.map((n, ci) => {
+      const u = units[ci] || "";
+      if (!u || /dd\.mm|yyyy|hh:mm/i.test(u)) return n;
+      return n ? `${n} ${u}` : u;
+    });
+    hdrIdx -= 1;
+  }
+  const preamble = rows.slice(0, hdrIdx);
+  let preambleUnit = null;
+  for (const r of preamble) {
+    const joined = r.map((c) => String(c ?? "").trim().replace(/^"|"$/g, "")).join(" ");
+    if (/(?:unit[eé]?|einheit|eenheid|yksikk[oö]|enota|unidade|jednotka)/i.test(joined)) {
+      const u = unitFactor(joined);
+      if (u) preambleUnit = u;
+    }
+  }
+  return {
+    header,
+    body: rows.slice(firstDataIdx).filter((r) => r.length >= 2),
+    preamble,
+    preambleUnit,
+  };
+}
+
+function dedupeChannelCols(cols, header, { isImport = false, gridImpRe = null } = {}) {
+  if (cols.length <= 1) return cols;
+  let out = cols.slice();
+  // 1. For grid import, prefer explicit grid-import columns (e.g. "Energie vom Netz", "Netzbezug")
+  // over generic total-consumption columns ("Verbrauch", "Gesamtverbrauch") in inverter exports (Fronius/SMA).
+  if (isImport && gridImpRe) {
+    const explicit = out.filter((ci) => gridImpRe.test(header[ci] || ""));
+    if (explicit.length && explicit.length < out.length) out = explicit;
+  }
+  if (out.length <= 1) return out;
+  // 2. Never sum an energy column (kWh/Wh) with a power column (kW/W) (e.g. Moj Elektro A+ [kWh] + P+ [kW]).
+  const energyCols = out.filter((ci) => { const u = unitFactor(header[ci]); return u && u.energy; });
+  const powerCols = out.filter((ci) => { const u = unitFactor(header[ci]); return u && !u.energy; });
+  if (energyCols.length && powerCols.length) out = energyCols;
+  if (out.length <= 1) return out;
+  // 3. Never sum an OBIS/total register (1.8.0 / 2.8.0 / Total / Gesamt) together with split tariff sub-registers (1.8.1 + 1.8.2 / T1 + T2 / HT + NT).
+  const totalCols = out.filter((ci) => /\b[12]\.8\.0\b|\btotal\b|\bgesamt/i.test(header[ci] || ""));
+  const subCols = out.filter((ci) => /\b[12]\.8\.[12]\b|\bt[12]\b|\b[hn]t\b|\bdag\b|\bnacht\b|\bhp\b|\bhc\b/i.test(header[ci] || ""));
+  if (totalCols.length && subCols.length) out = totalCols;
+  return out;
+}
+
+function detectMeterFormat(header, preamble) {
+  const hAll = header.join(" | ");
+  const pAll = preamble.map((r) => r.join(" ")).join(" | ");
+  const all = `${pAll} | ${hAll}`;
+  if (/energie\s+vom\s+netz|energie\s+ins\s+netz|direkt\s+verbraucht|solar\.web/i.test(all)) return "fronius";
+  if (/sunny\s*portal|pv-erzeugung|netzbezug.*netzeinspeisung/i.test(all)) return "sma";
+  if (/horodate|identifiant\s*prm|enedis|courbe\s+de\s+charge/i.test(all)) return "enedis";
+  if (/alkuaika|fingrid|datahub|ylij[aä][aä]m[aä]|mittausarvo/i.test(all)) return "fingrid";
+  if (/mojelektro|[cč]asovna\s+zna[cč]ka|prejeta\s+delovna|oddana\s+delovna/i.test(all)) return "mojelektro";
+  if (/e-redes|consumo\s+registado|energia\s+injetada|\bcpe\b/i.test(all)) return "eredes";
+  if (/odb[eě]r|dod[aá]vka|spot[rř]eba|[cč]ez|eg\.d/i.test(all)) return "cez";
+  if (/wiener\s*netze|z[aä]hlpunkt|datum\s+von.*datum\s+bis/i.test(all)) return "wiener-netze";
+  if (/\bfrom\b.*\bto\b.*\bconsumption\b.*\bunitprice\b/i.test(hAll)) return "tibber";
+  if (/discovergy|inexogy|\b1\.8\.0\b/i.test(all)) return "discovergy";
+  if (/consumption\s*\(kwh\).*estimated.*start/i.test(hAll)) return "octopus";
+  return undefined;
+}
+
 export function parseCsv(text) {
   if (typeof text !== "string" || !text.trim()) throw new Error("The file is empty.");
   if (text.length > 40_000_000) throw new Error("The file exceeds the maximum supported text size.");
@@ -604,21 +747,15 @@ export function parseCsv(text) {
   const wide = parseWideDaily(rows, d);
   if (wide) return wide;
   if (lines.length < 10) throw new Error("The file has fewer than 10 rows.");
-  // header = first row with a non-numeric, non-date cell
-  let headerIdx = -1;
-  for (let i = 0; i < Math.min(5, rows.length); i++) {
-    if (rows[i].some((c) => Number.isNaN(toNumber(c, true)) && Number.isNaN(toNumber(c, false)) && Number.isNaN(parseStamp(c)) && Number.isNaN(parseStamp(c, { mdFirst: true })))) { headerIdx = i; break; }
-  }
-  const header = headerIdx >= 0 ? rows[headerIdx].map((c) => c.trim().replace(/^"|"$/g, "")) : [];
-  const body = rows.slice(headerIdx + 1).filter((r) => r.length >= 2);
+  const { header, body, preamble, preambleUnit } = findTableHeader(rows);
   // decimal comma? semicolon files, or any value with a comma not followed by exactly three digits, or no dots at all among comma numbers
   const flat = body.slice(0, 300).flat();
   const dec = d === ";" || flat.some((c) => /^-?\d+,\d{1,2}$/.test(c.trim()) || /^-?\d+,\d{4,}$/.test(c.trim())) || (flat.some((c) => /^-?\d+,\d{3}$/.test(c.trim())) && !flat.some((c) => /^-?\d+\.\d+$/.test(c.trim())));
   const num = (c) => toNumber(c, dec);
-  // Fluvius (Belgium) pivoted Register/Volume format
-  if (header.length >= 4) {
-    const fluvius = parseFluvius(header, body, num);
-    if (fluvius) return fluvius;
+  // Pivoted long-format exports: Fluvius (BE), Fingrid Datahub (FI), and DACH pivoted OBIS
+  if (header.length >= 3) {
+    const pivoted = parsePivotedMeter(header, body, num, preambleUnit);
+    if (pivoted) return pivoted;
   }
   const ncol = Math.max(...body.slice(0, 50).map((r) => r.length));
   // time column: the one that parses as a date most often; a separate date+time pair is merged
@@ -637,31 +774,39 @@ export function parseCsv(text) {
     if (+m[2] > 12) bGt12++;
   }
   const mdFirst = bGt12 > 0 && aGt12 === 0;
-  // date-only column followed by a time column (e.g. "Datum;Tijd;kWh")
+  // date-only column followed by a time column (e.g. "Datum;Tijd;kWh", "Data;Hora;kW", "Datum;Čas od;Čas do;kWh", "Datum;Zeitraum (00:00 - 00:15)")
   let timeCol = -1;
   if (tCol + 1 < ncol) {
-    const isDateOnly = sample.every((r) => /^\s*"?\d{1,2}[-/.]\d{1,2}[-/.]\d{4}"?\s*$|^\s*"?\d{4}-\d{2}-\d{2}"?\s*$/.test(r[tCol] ?? ""));
-    const nextIsTime = sample.every((r) => /^\s*"?\d{1,2}:\d{2}(:\d{2})?"?\s*$/.test(r[tCol + 1] ?? ""));
+    const isDateOnly = sample.every((r) => /^\s*"?\d{1,2}[-/.]\d{1,2}[-/.]\d{4}"?\s*$|^\s*"?\d{4}[-/.]\d{2}[-/.]\d{2}"?\s*$/.test(r[tCol] ?? ""));
+    const nextIsTime = sample.every((r) => /^\s*"?\d{1,2}:\d{2}(?::\d{2})?(?:\s*[-–—]\s*\d{1,2}:\d{2}(?::\d{2})?)?"?\s*$/.test(r[tCol + 1] ?? ""));
     if (isDateOnly && nextIsTime) timeCol = tCol + 1;
   }
-  // value columns. Named files: every import column is summed (e.g. HomeWizard "Import T1 kWh" +
-  // "Import T2 kWh" = normal + off-peak tariff) and every export column is kept apart, so a home
-  // that already has solar keeps both sides of its meter. Unnamed files: the single best column.
+  // Optional dedicated per-row unit column (e.g. Fingrid "Yksikkö", Fluvius "Eenheid", DACH "Einheit")
+  const unitCol = header.findIndex((h) => /^(?:eenheid|einheit|unit[eé]?|yksikk[oö]|enota|udm|jednotka|unidade)\b/i.test(h));
+  let tableUnit = preambleUnit;
+  if (unitCol >= 0) {
+    const uSample = sample.map((r) => String(r[unitCol] ?? "").trim()).find((u) => unitFactor(u) !== null);
+    if (uSample) tableUnit = unitFactor(uSample);
+  }
+  // value columns. Named files: complementary import registers are summed (e.g. HomeWizard "Import T1 kWh" +
+  // "Import T2 kWh"), while grid export is kept separate and inverter solar/self-consumption/battery columns are excluded.
   const numScore = (ci) => sample.filter((r) => !Number.isNaN(num(r[ci] ?? ""))).length;
-  const pref = /kwh|consum|import|verbruik|afname|pr[eé]l[eè]v|levering|bezug|consommation|consumo|usage|energy|value|wh\b|\bkw\b/i;
-  const anti = /export|terug|einspeis|inject|generat|product|solar|pv|feed|teruglever|return/i;
-  const skip = /max|\bl[123]\b|volt|amp|current|gas|m3|m³|price|prijs|preis|prix|cost|kosten|estimat|valid|status|qualit|flag/i; // phase peaks, voltage, gas, prices, flags
+  const gridImpRe = /(?:grid[\s_-]*import|from[\s_-]*grid|energie\s+vom\s+netz|vom\s+netz|netzbezug|nettobezug|\bbezug\b|afname|pr[eé]l[eè]v|levering|preliev|odb[eě]r|prejeta|odjem|soutirage|1[-.]0:1\.8\.[012]|\b1\.8\.[012]\b|(?<![a-z0-9])a\+(?![a-z0-9])|(?<![a-z0-9])\+a(?![a-z0-9])|import)/i;
+  const pref = /kwh|consum|import|verbruik|afname|pr[eé]l[eè]v|levering|bezug|verbrauch|wirkenergie|vom\s+netz|consommation|soutirage|valeur|puissance|consumo|ativa|usage|energy|energie|value|kulutus|m[aä][aä]r[aä]|maara|mittausarvo|quantity|spot[rř]eba|odb[eě]r|prejeta|poraba|odjem|\b1\.8\.[012]\b|(?<![a-z0-9])(?:a\+|\+a|p\+)(?![a-z0-9])|wh\b|\bkw\b/i;
+  const anti = /export|terug|einspeis|ins\s+netz|r[uü]ckspeis|lieferung|inject|injetad|inje[cç][aã]o|excedente|surplus|ylij[aä][aä]m[aä]|dod[aá]vka|oddana|oddaja|revente|generat|product|produkt|solar|\bpv\b|feed|teruglever|return|\b2\.8\.[012]\b|(?<![a-z0-9])(?:a-|-a|p-)(?![a-z0-9])/i;
+  const skip = /max|\bl[123]\b|volt|amp|current|gas|aardgas|m3|m³|price|prijs|preis|prix|cost|kosten|estimat|valid|status|estado|stav|tila|qualit|kakovost|flag|currency|w[aä]hrung|jalova|reaktiv|reattiv|reactive|varh|kvar|\b[34]\.8\.|(?<![a-z0-9])[qr][+-](?![a-z0-9])/i;
   const numeric = [];
-  for (let ci = 0; ci < ncol; ci++) if (ci !== tCol && ci !== timeCol && numScore(ci) >= N * 0.5) numeric.push(ci);
-  // grid export only; solar *production* columns (inverter data) are not export and are left out
-  const exportRe = /export|terug|einspeis|inject|feed|return/i, productionRe = /generat|product|solar|\bpv\b|opwek|erzeug/i;
+  for (let ci = 0; ci < ncol; ci++) if (ci !== tCol && ci !== timeCol && ci !== unitCol && numScore(ci) >= N * 0.5) numeric.push(ci);
+  // grid export only; solar *production*, self-consumption and battery columns (inverter exports) are excluded
+  const exportRe = /export|terug|einspeis|ins\s+netz|r[uü]ckspeis|lieferung|inject|injetad|inje[cç][aã]o|excedente|surplus|ylij[aä][aä]m[aä]|dod[aá]vka|oddana|oddaja|revente|feed|return|\b2\.8\.[012]\b|(?<![a-z0-9])(?:a-|-a|p-)(?![a-z0-9])/i;
+  const productionRe = /generat|product|produkt|solar|\bpv\b|opwek|erzeug|tuotanto|eigenverbrauch|direkt\s*verbraucht|direct\s*consum|self[- ]?consum|autoconsom|autark|batter[iy]|akku|speicher|\bsoc\b|ladezustand/i;
   const named = (re) => numeric.filter((ci) => header[ci] && !skip.test(header[ci]) && !productionRe.test(header[ci]) && re.test(header[ci]));
-  const expCols = named(exportRe);
-  let impCols = named(pref).filter((ci) => !expCols.includes(ci) && !anti.test(header[ci]));
+  let expCols = dedupeChannelCols(named(exportRe), header);
+  let impCols = dedupeChannelCols(named(pref).filter((ci) => !expCols.includes(ci) && !anti.test(header[ci])), header, { isImport: true, gridImpRe });
   if (!impCols.length) {
     let vCol = -1, vBest = -1;
     for (const ci of numeric) {
-      if (header[ci] && skip.test(header[ci])) continue;
+      if (header[ci] && (skip.test(header[ci]) || productionRe.test(header[ci]))) continue;
       let sc = numScore(ci);
       if (header[ci] && anti.test(header[ci])) sc -= 2000;
       if (sc > vBest) { vBest = sc; vCol = ci; }
@@ -676,6 +821,7 @@ export function parseCsv(text) {
   function series(ci) {
     let pts = [];
     for (const r of body) {
+      if (unitCol >= 0 && /m3|m³|varh|kvar/i.test(r[unitCol] || "")) continue;
       const t = parseStamp(timeCol >= 0 ? `${r[tCol]} ${r[timeCol]}` : r[tCol], { mdFirst });
       const v = num(r[ci]);
       if (Number.isNaN(t) || Number.isNaN(v)) continue;
@@ -697,7 +843,7 @@ export function parseCsv(text) {
     const span = pts[pts.length - 1].v - pts[0].v;
     const cumulative = pts[0].v >= 0 && increasing > (pts.length - 1) * 0.995 && span > 0
       && (pts[0].v > 50 || pts[pts.length - 1].v > 50 || (pts.length >= 96 && span > 1));
-    const unit = unitFactor(header[ci]);
+    const unit = unitFactor(header[ci]) || tableUnit;
     let out = [];
     if (cumulative) {
       const k = unit ? unit.k : pts[pts.length - 1].v - pts[0].v > 200000 ? 0.001 : 1; // Wh vs kWh counters
@@ -738,8 +884,10 @@ export function parseCsv(text) {
   if (interval > 60) warnings.push(`Readings are every ${interval} minutes; the simulator works best with 15 or 60 minute data.`);
   if (!expCols.length && negatives > 0.05) warnings.push("Some readings are negative (export). Only consumption from the grid is used; if you already have solar, your real use is higher than shown.");
   const names = (cols) => cols.map((ci) => header[ci] || `column ${ci + 1}`).join(" + ");
+  const format = detectMeterFormat(header, preamble);
   return {
     readings, interval, hasExport: expCols.length > 0, multi,
+    ...(format ? { format } : {}),
     columns: { time: header[tCol] || `column ${tCol + 1}`, value: names(impCols), ...(expCols.length ? { export: names(expCols) } : {}) },
     warnings: [...new Set(warnings)],
   };

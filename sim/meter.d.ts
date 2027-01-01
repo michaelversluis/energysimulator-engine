@@ -9,12 +9,31 @@ export interface MeterReading {
   exp?: number;
 }
 
+export type MeterFormat =
+  | "fluvius"
+  | "nem12"
+  | "greenbutton"
+  | "e-distribuzione"
+  | "wide-daily"
+  | "fingrid"
+  | "enedis"
+  | "eredes"
+  | "mojelektro"
+  | "cez"
+  | "wiener-netze"
+  | "fronius"
+  | "sma"
+  | "tibber"
+  | "discovergy"
+  | "octopus"
+  | "obis-pivoted";
+
 export interface ParsedCsv {
   readings: MeterReading[];
   interval: number;
   hasExport: boolean;
   multi: boolean;
-  format?: "fluvius" | "nem12" | "greenbutton" | "e-distribuzione" | "wide-daily";
+  format?: MeterFormat;
   columns: {
     time: string;
     value: string;
@@ -63,7 +82,7 @@ export type ImportedMeter = YearLoad & {
   readings: number;
   fileCount: number;
   duplicatesSkipped: number;
-  format?: "fluvius" | "nem12" | "greenbutton" | "e-distribuzione" | "wide-daily";
+  format?: MeterFormat;
   export?: Float64Array;
   exportKwhYear?: number;
 };

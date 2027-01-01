@@ -1,7 +1,8 @@
 // Fetch one year of real wholesale electricity prices per country and store them as an hourly
 // series in data/prices/<CC>.json. Run once per year:
-//   node scripts/fetch-prices.mjs 2025            (all countries)
-//   node scripts/fetch-prices.mjs 2025 NL AU      (selected)
+//   node scripts/fetch-prices.mjs 2026            (all countries)
+//   node scripts/fetch-prices.mjs 2026 NL AU      (selected)
+//   USE_EMBER_EU=1 node scripts/fetch-prices.mjs 2026  (use Ember CC BY 4.0 for all EU zones)
 // Sources (all public, no account or API key, reuse allowed with attribution):
 //   - Europe: Energy-Charts (Fraunhofer ISE), day-ahead, CC BY 4.0;
 //             Ember Energy European Wholesale Electricity Price Data (ENTSO-E), CC BY 4.0.
@@ -95,10 +96,14 @@ export function parseEmber(csv, fx = 1) {
 
 async function ember(fileName, year, fx = 1) {
   if (!emberZipCache) {
-    emberZipCache = await getWithRetry(EMBER_ZIP_URL, {
-      label: "Ember hourly ZIP", binary: true,
-      ok: (b) => b[0] === 0x50 && b[1] === 0x4b, baseWait: 15_000,
-    });
+    if (process.env.EMBER_ZIP_PATH) {
+      emberZipCache = readFileSync(process.env.EMBER_ZIP_PATH);
+    } else {
+      emberZipCache = await getWithRetry(EMBER_ZIP_URL, {
+        label: "Ember hourly ZIP", binary: true,
+        ok: (b) => b[0] === 0x50 && b[1] === 0x4b, baseWait: 15_000,
+      });
+    }
   }
   const dir = mkdtempSync(join(tmpdir(), "ember-"));
   try {
@@ -232,24 +237,26 @@ function unzipCsv(buf) {
 async function caiso(node, year) {
   const out = [];
   const stamp = (t) => new Date(t).toISOString().replace(/-/g, "").slice(0, 11) + ":00-0000";
-  // Half-month windows in UTC (OASIS refuses more than 31 days per query), through the first
-  // hours of the next year for the hours west of UTC. OASIS asks for >= 5 s between requests.
+  // 28-day windows in UTC (safely under OASIS 31-day cap), through Jan 2 of next year for UTC-8 PST hours.
   const bounds = [];
-  for (let m = 0; m <= 12; m++) bounds.push(Date.UTC(year, m, 1), Date.UTC(year, m, 16));
-  bounds.splice(bounds.indexOf(Date.UTC(year + 1, 0, 16)) + 1);
+  const endAll = Date.UTC(year + 1, 0, 2);
+  for (let t = Date.UTC(year, 0, 1); t < endAll; t += 28 * 86_400_000) bounds.push(t);
+  bounds.push(endAll);
   for (let i = 0; i + 1 < bounds.length; i++) {
     const label = `US ${new Date(bounds[i]).toISOString().slice(0, 10)}`;
     const url = `https://oasis.caiso.com/oasisapi/SingleZip?queryname=PRC_LMP&market_run_id=DAM&node=${node}` +
       `&startdatetime=${stamp(bounds[i])}&enddatetime=${stamp(bounds[i + 1])}&version=12&resultformat=6`;
     let csv = "";
     for (let attempt = 1; attempt <= 6 && !csv.startsWith("INTERVALSTARTTIME_GMT"); attempt++) {
-      if (attempt > 1) { console.error(`  ${label}: no price csv in zip — retry`); await sleep(20_000 * attempt); }
-      const buf = await getWithRetry(url, { label, binary: true, ok: (b) => b[0] === 0x50 && b[1] === 0x4b, baseWait: 20_000 });
+      if (attempt > 1) { console.error(`  ${label}: no price csv in zip — retry`); await sleep(15_000 * attempt); }
+      const buf = await getWithRetry(url, { label, binary: true, ok: (b) => b[0] === 0x50 && b[1] === 0x4b, baseWait: 15_000 });
       csv = unzipCsv(buf);
     }
     if (!csv.startsWith("INTERVALSTARTTIME_GMT")) throw new Error(`${label}: gave up`);
-    out.push(parseCaiso(csv));
-    await sleep(8_000);
+    const parsed = parseCaiso(csv);
+    console.error(`  ${label}: ${parsed.unix_seconds.length}h`);
+    out.push(parsed);
+    await sleep(6_000);
   }
   return out;
 }
@@ -274,20 +281,44 @@ const EMBER = {
   credit: () => "Ember Energy (ember-energy.org), CC BY 4.0",
   currency: "EUR", kind: "day-ahead",
 };
+const EMBER_EU_FILES = {
+  NL: ["Netherlands.csv", "NL"],
+  DE: ["Germany.csv", "DE-LU"],
+  BE: ["Belgium.csv", "BE"],
+  FR: ["France.csv", "FR"],
+  AT: ["Austria.csv", "AT"],
+  IT: ["Italy.csv", "IT (PUN)"],
+  CH: ["Switzerland.csv", "CH"],
+  PL: ["Poland.csv", "PL"],
+};
+const FX_BY_YEAR = {
+  2025: { CZK: 24.8, HUF: 400, SEK: 11.05, NOK: 11.65 },
+  2026: { CZK: 24.32, HUF: 368.3, SEK: 10.97, NOK: 10.97 },
+};
+const fxRate = (cur, year) => (FX_BY_YEAR[year] || FX_BY_YEAR[2026])[cur];
+const useEmberEu = () => process.env.USE_EMBER_EU === "1";
+
 // GB (Elexon Market Index Data) is deliberately not listed: the BMRS open licence
 // excludes third-party rights, and the market index comes from EPEX SPOT / Nord Pool.
 export const SOURCES = {
-  ...Object.fromEntries(Object.entries(ZONES).map(([cc, zone]) => [cc, { ...EC, zone, fetch: (y) => energyCharts(zone, y) }])),
+  ...Object.fromEntries(Object.entries(ZONES).map(([cc, zone]) => [cc, {
+    ...(useEmberEu() ? EMBER : EC),
+    utcOffset: 1,
+    zone: useEmberEu() ? EMBER_EU_FILES[cc][1] : zone,
+    fetch: (y) => useEmberEu() ? ember(EMBER_EU_FILES[cc][0], y, 1) : energyCharts(zone, y),
+  }])),
+  ES: { ...EMBER, zone: "ES (Spain)", utcOffset: 1, fetch: (y) => ember("Spain.csv", y, 1) },
+  IE: { ...EMBER, zone: "IE (Ireland)", utcOffset: 0, fetch: (y) => ember("Ireland.csv", y, 1) },
   LU: { ...EMBER, zone: "LU (DE-LU)", utcOffset: 1, fetch: (y) => ember("Luxembourg.csv", y, 1) },
   FI: { ...EMBER, zone: "FI (Finland)", utcOffset: 2, fetch: (y) => ember("Finland.csv", y, 1) },
-  CZ: { ...EMBER, zone: "CZ (Czechia)", utcOffset: 1, currency: "CZK", kind: "day-ahead (EUR→CZK at 2025 avg 24.8)", fetch: (y) => ember("Czechia.csv", y, 24.8) },
-  HU: { ...EMBER, zone: "HU (Hungary)", utcOffset: 1, currency: "HUF", kind: "day-ahead (EUR→HUF at 2025 avg 400)", fetch: (y) => ember("Hungary.csv", y, 400) },
+  CZ: { ...EMBER, zone: "CZ (Czechia)", utcOffset: 1, currency: "CZK", kind: (y) => `day-ahead (EUR→CZK at ${y} ECB avg ${fxRate("CZK", y)})`, fetch: (y) => ember("Czechia.csv", y, fxRate("CZK", y)) },
+  HU: { ...EMBER, zone: "HU (Hungary)", utcOffset: 1, currency: "HUF", kind: (y) => `day-ahead (EUR→HUF at ${y} ECB avg ${fxRate("HUF", y)})`, fetch: (y) => ember("Hungary.csv", y, fxRate("HUF", y)) },
   PT: { ...EMBER, zone: "PT (Portugal)", utcOffset: 0, fetch: (y) => ember("Portugal.csv", y, 1) },
   GR: { ...EMBER, zone: "GR (Greece)", utcOffset: 2, fetch: (y) => ember("Greece.csv", y, 1) },
   SI: { ...EMBER, zone: "SI (Slovenia)", utcOffset: 1, fetch: (y) => ember("Slovenia.csv", y, 1) },
   DK: { ...EDS, zone: "DK1 (West Denmark)", currency: "DKK", kind: "day-ahead", fetch: (y) => energinet("DK1", y, { field: "SpotPriceDKK", altField: "DayAheadPriceDKK", fx: 1 }) },
-  SE: { ...EDS, zone: "SE3 (Central Sweden)", currency: "SEK", kind: "day-ahead (EUR→SEK at 2025 avg 11.05)", fetch: (y) => energinet("SE3", y, { fx: 11.05 }) },
-  NO: { ...EDS, zone: "NO2 (South Norway)", currency: "NOK", kind: "day-ahead (EUR→NOK at 2025 avg 11.65)", fetch: (y) => energinet("NO2", y, { fx: 11.65 }) },
+  SE: { ...EDS, zone: "SE3 (Central Sweden)", currency: "SEK", kind: (y) => `day-ahead (EUR→SEK at ${y} ECB avg ${fxRate("SEK", y)})`, fetch: (y) => energinet("SE3", y, { fx: fxRate("SEK", y) }) },
+  NO: { ...EDS, zone: "NO2 (South Norway)", currency: "NOK", kind: (y) => `day-ahead (EUR→NOK at ${y} ECB avg ${fxRate("NOK", y)})`, fetch: (y) => energinet("NO2", y, { fx: fxRate("NOK", y) }) },
   AU: {
     zone: "NSW1 (New South Wales)", utcOffset: 10, currency: "AUD", kind: "NEM regional reference price, 5-minute",
     source: "AEMO (Australian Energy Market Operator), aggregated price and demand data, region NSW1",
@@ -322,16 +353,24 @@ export function toHourly(datasets) {
 
 /** 8760 hourly per-kWh values for the year, starting 1 Jan 00:00 local standard time
  *  (UTC + utcOffset hours; daylight saving ignored, like the simulator's own year).
- *  Default offset +1 = Central European Time. Missing hours take the previous value. */
+ *  Default offset +1 = Central European Time. Short gaps (1-2 h) carry forward the previous
+ *  hour; longer missing-day gaps copy the same hour 24 h earlier to preserve the daily curve. */
 export function yearSeries(sums, year, utcOffset = 1) {
   const first = Math.floor(Date.UTC(year, 0, 1) / 3_600_000) - utcOffset;
   const out = new Array(8760);
   let last = null;
+  let missRun = 0;
   for (let i = 0; i < 8760; i++) {
     const s = sums.get(first + i);
-    const v = s ? s[0] / s[1] / 1000 : last;
-    out[i] = v === null ? 0 : Math.round(v * 10000) / 10000;
-    if (s) last = out[i];
+    if (s) {
+      out[i] = Math.round((s[0] / s[1] / 1000) * 10000) / 10000;
+      last = out[i];
+      missRun = 0;
+    } else {
+      missRun++;
+      if (missRun >= 3 && i >= 24) out[i] = out[i - 24];
+      else out[i] = last === null ? 0 : last;
+    }
   }
   return out;
 }
@@ -347,7 +386,7 @@ export function stats(hourly, sums, year, utcOffset) {
 }
 
 async function main() {
-  const year = Number(process.argv[2] || 2025);
+  const year = Number(process.argv[2] || 2026);
   const wanted = process.argv.slice(3);
   const list = wanted.length ? wanted : Object.keys(SOURCES);
   await mkdir("data/prices", { recursive: true });
@@ -359,9 +398,10 @@ async function main() {
     const hourly = yearSeries(sums, year, src.utcOffset);
     const { avg, sd, covered } = stats(hourly, sums, year, src.utcOffset);
     const tz = `UTC${src.utcOffset >= 0 ? "+" : ""}${src.utcOffset}`;
+    const kindStr = typeof src.kind === "function" ? src.kind(year) : src.kind;
     await writeFile(`data/prices/${cc}.json`, JSON.stringify({
       country: cc, zone: src.zone, year,
-      unit: `${src.currency}/kWh, ${src.kind}, excl. taxes and supplier margin`,
+      unit: `${src.currency}/kWh, ${kindStr}, excl. taxes and supplier margin`,
       timezone: `${tz}, local standard time, hour 0 = 1 Jan 00:00 (daylight saving ignored)`,
       source: src.source, license: src.license, credit: src.credit(year),
       average: Math.round(avg * 10000) / 10000, hourly,
