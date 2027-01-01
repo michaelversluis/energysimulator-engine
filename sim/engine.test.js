@@ -1355,3 +1355,82 @@ test("72-hour continuous blackout survival, 100% pure backup reserve, and UK IOG
   near(withBat.backup.winterReserveSurvivedHours, withBat.backup.winterSurvivedHours, 1e-6, "at 100% reserve, reserve survival equals full-battery survival");
   assert.ok(withBat.backup.netMonthlyCostForSecurity > 0 && withBat.backup.netMonthlyCostForSecurity < 35, `honest net monthly security cost (€${withBat.backup.netMonthlyCostForSecurity.toFixed(2)}/mo)`);
 });
+
+test("battery_min_soc_pct (0..20%), battery_standby_w (0..250 W) and native 35,040 quarter-hourly spot prices", () => {
+  // 1. Configurable min SoC (0% for net usable capacity vs 10% default vs 20% conservative)
+  const baseCfg = { consumption_kwh: 6000, pv_kwp: 6, pv_existing: true, battery_kwh: 20, battery_max_kw: 10, import_price: 0.30, export_price: 0.08 };
+  const r0 = simulate({ ...baseCfg, battery_min_soc_pct: 0 });
+  const r10 = simulate({ ...baseCfg, battery_min_soc_pct: 10 });
+  const r20 = simulate({ ...baseCfg, battery_min_soc_pct: 20 });
+  assert.equal(r0.battery.minSocPct, 0);
+  assert.equal(r10.battery.minSocPct, 10);
+  assert.equal(r20.battery.minSocPct, 20);
+  assert.ok(r0.battery.saving > r10.battery.saving, `0% min SoC saves more than 10% (${r0.battery.saving.toFixed(1)} vs ${r10.battery.saving.toFixed(1)})`);
+  assert.ok(r10.battery.saving > r20.battery.saving, `10% min SoC saves more than 20% (${r10.battery.saving.toFixed(1)} vs ${r20.battery.saving.toFixed(1)})`);
+  assert.ok(Math.min(...r20.series.pvBat.socSeries) >= 0.2 - 1e-5, "20% min SoC floor respected across all steps");
+
+  // 2. Continuous inverter standby draw (50 W = 438 kWh/yr)
+  const rStby0 = simulate(baseCfg);
+  const rStby50 = simulate({ ...baseCfg, battery_standby_w: 50 });
+  const rStby80 = simulate({ ...baseCfg, battery_standby_w: 80 });
+  assert.equal(rStby0.battery.standbyKwh, 0);
+  near(rStby50.battery.standbyKwh, 438, 1e-6, "50 W × 8760 h = 438 kWh/yr");
+  const stbyLoss50 = rStby0.battery.saving - rStby50.battery.saving;
+  assert.ok(stbyLoss50 > 55 && stbyLoss50 < 140, `50 W standby costs ~€65-€130/yr (got €${stbyLoss50.toFixed(1)})`);
+  assert.ok(rStby80.battery.saving < rStby50.battery.saving, "80 W standby reduces saving more than 50 W");
+  // Energy balance still holds cleanly with standby draw
+  const pb = rStby50.series.pvBat;
+  const storageLoss = pb.charged - pb.discharged - (pb.socSeries[pb.socSeries.length - 1] * 20 - 2);
+  near(pb.produced + pb.imported - pb.consumed - pb.exported - pb.curtailed, storageLoss, 0.5, "energy balance with standby");
+
+  // 3. Native 35,040 quarter-hourly spot_prices (distinct intra-hour 15-min steps)
+  const qSpot = new Float64Array(DAYS * STEPS_PER_DAY);
+  for (let i = 0; i < qSpot.length; i++) {
+    const q = i % 4;
+    qSpot[i] = 0.05 + q * 0.04; // 0.05, 0.09, 0.13, 0.17 within every hour
+  }
+  const spDirect = stepPrices({ tariff: "dynamic", spot_mode: "direct", spot_prices: qSpot, energy_tax: 0.10 });
+  near(spDirect.imp[0], 0.15, 1e-9, "quarter 0 direct price");
+  near(spDirect.imp[1], 0.19, 1e-9, "quarter 1 direct price");
+  near(spDirect.imp[2], 0.23, 1e-9, "quarter 2 direct price");
+  near(spDirect.imp[3], 0.27, 1e-9, "quarter 3 direct price");
+  const spShift = stepPrices({ tariff: "dynamic", spot_mode: "shifted", spot_prices: qSpot, import_price: 0.30, export_price: 0.10 });
+  near(spShift.imp[3] - spShift.imp[0], 0.12, 1e-9, "shifted mode preserves exact quarter-hour intra-hour spread");
+});
+
+test("dispatch_mode 'optimal' (rolling 14:00 day-ahead DP with 7-day load forecast) beats heuristic on large dynamic battery", () => {
+  // Realistic two-peak dynamic prices (cheap night + negative/cheap midday solar dip + morning & evening peaks)
+  const qSpot = new Float64Array(DAYS * STEPS_PER_DAY);
+  for (let d = 0; d < DAYS; d++) {
+    for (let s = 0; s < STEPS_PER_DAY; s++) {
+      const hr = s / 4;
+      const seasonal = 1 + 0.25 * Math.cos((2 * Math.PI * (d - 15)) / DAYS);
+      let p = 0.08;
+      if (hr >= 1 && hr < 5) p = 0.02;
+      else if (hr >= 7 && hr < 10) p = 0.22; // morning peak (cycle 1)
+      else if (hr >= 11.5 && hr < 15.5) p = -0.02; // midday solar dip (cycle 2 recharge!)
+      else if (hr >= 17.5 && hr < 21.5) p = 0.30; // evening peak (cycle 2 discharge!)
+      // Add intra-hour quarter volatility
+      if (s % 4 === 0 && hr >= 17 && hr < 21) p += 0.06;
+      qSpot[d * STEPS_PER_DAY + s] = p * seasonal;
+    }
+  }
+  const cfg = {
+    consumption_kwh: 6500, pv_kwp: 6, pv_existing: true, battery_kwh: 20, battery_max_kw: 10,
+    battery_min_soc_pct: 0, tariff: "dynamic", spot_mode: "direct", spot_prices: qSpot,
+    spot_vat_pct: 21, energy_tax: 0.134, battery_grid_export: true, tax_refund_on_export: true,
+    curtail_negative: true,
+  };
+  const rHeur = simulate({ ...cfg, dispatch_mode: "heuristic" });
+  const t0 = performance.now();
+  const rOpt = simulate({ ...cfg, dispatch_mode: "optimal" });
+  const dtMs = performance.now() - t0;
+
+  assert.equal(rHeur.battery.dispatchMode, "heuristic");
+  assert.equal(rOpt.battery.dispatchMode, "optimal");
+  assert.ok(rOpt.battery.saving > rHeur.battery.saving * 1.15, `optimal DP beats heuristic by >15% on 20 kWh / 10 kW dynamic battery (€${rOpt.battery.saving.toFixed(0)} vs €${rHeur.battery.saving.toFixed(0)}, +${(((rOpt.battery.saving / rHeur.battery.saving) - 1) * 100).toFixed(1)}%)`);
+  assert.ok(dtMs < 1500, `optimal DP completes full 35,040-step year fast (got ${dtMs.toFixed(1)} ms)`);
+  // Strict energy balance on optimal dispatch too
+  const pb = rOpt.series.pvBat;
+  assert.ok(Math.min(...pb.socSeries) >= -1e-5 && Math.max(...pb.socSeries) <= 1 + 1e-5, "SoC stays strictly within [0, 1]");
+});

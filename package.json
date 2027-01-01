@@ -1,6 +1,6 @@
 {
   "name": "energysimulator-engine",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "type": "module",
   "description": "Is a home battery worth it? A full year of solar + battery in 15-minute steps, with your own prices or smart-meter data.",
   "license": "Apache-2.0",

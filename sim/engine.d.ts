@@ -8,6 +8,7 @@ export type TariffMode = "flat" | "daynight" | "tou" | "dynamic";
 export type SpotPricingMode = "shifted" | "direct";
 export type TouPresetName = "uk_octopus_flux" | "uk_octopus_go" | "uk_octopus_iog" | "es_20td" | "us_ca_nem3" | "pt_trihoraria" | "pt_trihoraria_2027" | "it_f123" | "fr_hchp";
 export type BatteryLocation = "indoor" | "garage" | "outdoor";
+export type DispatchMode = "heuristic" | "optimal";
 
 export interface TouWindow {
   /** Start hour, in quarter-hour steps (17.5 = 17:30). */
@@ -82,6 +83,9 @@ export interface SimulationInput {
   dst?: boolean;
   battery_kwh?: number;
   battery_max_kw?: number;
+  battery_min_soc_pct?: number;
+  battery_standby_w?: number;
+  dispatch_mode?: DispatchMode;
   battery_location?: BatteryLocation;
   curtail_negative?: boolean;
   max_export_kw?: number | null;
@@ -167,6 +171,9 @@ export interface ResolvedSimulationInput {
   dst: boolean;
   battery_kwh: number;
   battery_max_kw: number;
+  battery_min_soc_pct: number;
+  battery_standby_w: number;
+  dispatch_mode: DispatchMode;
   battery_location: BatteryLocation;
   curtail_negative: boolean;
   max_export_kw: number | null;
@@ -402,6 +409,9 @@ export interface SimulationResult {
     exported: number;
     imported: number;
     curtailed: number;
+    standbyKwh: number;
+    minSocPct: number;
+    dispatchMode: DispatchMode;
     cycles: number;
     selfConsumptionPct: number;
     selfSufficiencyPct: number;
