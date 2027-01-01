@@ -1521,3 +1521,69 @@ test("dispatch_mode 'optimal' load and solar forecasts are strictly causal (zero
     }
   }
 });
+
+test("stepPrices aligns standard-time spot_prices to local DST wall-clock hours when dst=true and respects spot_prices_dst", () => {
+  assert.equal(DEFAULTS.spot_prices_dst, false);
+  // Build standard-time hourly array where each hour's price equals its standard hour-of-day (0..23)
+  const spot = new Float64Array(DAYS * 24);
+  for (let d = 0; d < DAYS; d++) {
+    for (let h = 0; h < 24; h++) spot[d * 24 + h] = h * 0.01;
+  }
+  const winterDay = 15; // Jan 16 (not DST in north, DST in south)
+  const summerDay = 172; // Jun 22 (DST in north, not DST in south)
+
+  // 1. Default (dst=true, spot_prices_dst=false, north): winter unchanged, summer shifted +1h so 13:00 std lands at 14:00 local CEST
+  const pNorth = stepPrices({ tariff: "dynamic", spot_mode: "direct", spot_prices: spot });
+  near(pNorth.imp[winterDay * STEPS_PER_DAY + 14 * 4], 0.14, 1e-9, "winter 14:00 uses std 14:00");
+  near(pNorth.imp[summerDay * STEPS_PER_DAY + 14 * 4], 0.13, 1e-9, "summer 14:00 CEST uses std 13:00 CET");
+  near(pNorth.imp[summerDay * STEPS_PER_DAY + 0], 0.23, 1e-9, "summer 00:00 CEST uses previous day 23:00 CET");
+
+  // 2. dst=false disables shift
+  const pNoDst = stepPrices({ tariff: "dynamic", spot_mode: "direct", spot_prices: spot, dst: false });
+  near(pNoDst.imp[summerDay * STEPS_PER_DAY + 14 * 4], 0.14, 1e-9, "dst=false keeps summer unshifted");
+
+  // 3. spot_prices_dst=true keeps already-local prices untouched even when dst=true
+  const pAlreadyDst = stepPrices({ tariff: "dynamic", spot_mode: "direct", spot_prices: spot, dst: true, spot_prices_dst: true });
+  near(pAlreadyDst.imp[summerDay * STEPS_PER_DAY + 14 * 4], 0.14, 1e-9, "spot_prices_dst=true avoids double shift");
+
+  // 4. Southern hemisphere flips DST season (Jan is summer DST, Jun is winter)
+  const pSouth = stepPrices({ tariff: "dynamic", spot_mode: "direct", spot_prices: spot, hemisphere: "south" });
+  near(pSouth.imp[winterDay * STEPS_PER_DAY + 14 * 4], 0.13, 1e-9, "south Jan 14:00 AEDT uses std 13:00 AEST");
+  near(pSouth.imp[summerDay * STEPS_PER_DAY + 14 * 4], 0.14, 1e-9, "south Jun 14:00 AEST unchanged");
+
+  // 5. Shifted mode preserves exact annual mean import_price & export_price
+  const pShifted = stepPrices({ tariff: "dynamic", spot_mode: "shifted", spot_prices: spot, import_price: 0.30, export_price: 0.08 });
+  const meanImp = pShifted.imp.reduce((a, b) => a + b, 0) / pShifted.imp.length;
+  const meanExp = pShifted.exp.reduce((a, b) => a + b, 0) / pShifted.exp.length;
+  near(meanImp, 0.30, 1e-9, "shifted mode preserves exact annual mean import_price");
+  near(meanExp, 0.08, 1e-9, "shifted mode preserves exact annual mean export_price");
+});
+
+test("battery_round_trip_pct (60..98%) controls AC-AC efficiency monotonically across flat, heuristic and optimal dispatch", () => {
+  assert.equal(DEFAULTS.battery_round_trip_pct, 90);
+  const nlPrices = JSON.parse(readFileSync(new URL("../data/prices/NL.json", import.meta.url), "utf8")).hourly;
+
+  // Flat tariff: higher round-trip efficiency strictly raises battery saving
+  const flatBase = { consumption_kwh: 4500, pv_kwp: 6, pv_existing: true, battery_kwh: 10, import_price: 0.30, export_price: 0.05 };
+  const f75 = simulate({ ...flatBase, battery_round_trip_pct: 75 });
+  const f85 = simulate({ ...flatBase, battery_round_trip_pct: 85 });
+  const f90 = simulate({ ...flatBase, battery_round_trip_pct: 90 });
+  const f95 = simulate({ ...flatBase, battery_round_trip_pct: 95 });
+  assert.equal(f85.battery.roundTripPct, 85);
+  assert.equal(simulate({ ...flatBase, battery_round_trip_pct: 40 }).battery.roundTripPct, 60, "clamps lower bound to 60%");
+  assert.equal(simulate({ ...flatBase, battery_round_trip_pct: 105 }).battery.roundTripPct, 98, "clamps upper bound to 98%");
+  assert.ok(f75.battery.saving < f85.battery.saving && f85.battery.saving < f90.battery.saving && f90.battery.saving < f95.battery.saving,
+    `flat saving rises strictly with RTE: 75% €${f75.battery.saving.toFixed(1)} < 85% €${f85.battery.saving.toFixed(1)} < 90% €${f90.battery.saving.toFixed(1)} < 95% €${f95.battery.saving.toFixed(1)}`);
+
+  // Dynamic optimal DP: 81% (measured real-world AC-AC hardware) saves materially less than 90%, and tax-refund stays strictly monotonic
+  const dynBase = {
+    spot_prices: nlPrices, pv_kwp: 8, battery_kwh: 20, battery_max_kw: 10, battery_min_soc_pct: 0,
+    tariff: "dynamic", spot_mode: "direct", spot_vat_pct: 21, spot_export_vat_pct: 0,
+    energy_tax: 0.111, battery_grid_export: true, dispatch_mode: "optimal",
+  };
+  const d81F = simulate({ ...dynBase, battery_round_trip_pct: 81, tax_refund_on_export: false });
+  const d81T = simulate({ ...dynBase, battery_round_trip_pct: 81, tax_refund_on_export: true });
+  const d90T = simulate({ ...dynBase, battery_round_trip_pct: 90, tax_refund_on_export: true });
+  assert.ok(d81T.battery.saving < d90T.battery.saving - 80, `81% RTE saves materially less than 90% under dynamic DP (€${d81T.battery.saving.toFixed(0)} vs €${d90T.battery.saving.toFixed(0)})`);
+  assert.ok(d81T.battery.cost <= d81F.battery.cost + 1e-6, `tax_refund stays strictly monotonic at 81% RTE (€${d81T.battery.cost.toFixed(1)} vs €${d81F.battery.cost.toFixed(1)})`);
+});

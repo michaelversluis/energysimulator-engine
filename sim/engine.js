@@ -36,6 +36,7 @@ export const DEFAULTS = {
   battery_kwh: 0,
   battery_max_kw: 0, // optional max battery charge/discharge power in kW (0 = auto 0.5C; e.g. 0.8 for an 800 W plug-in battery; up to 100 kW)
   battery_min_soc_pct: 10, // minimum state-of-charge floor in % (0..20; default 10% for gross datasheet kWh, set 0% if entering net usable kWh)
+  battery_round_trip_pct: 90, // AC-AC round-trip efficiency in % (60..98; default 90%, e.g. 80-85% for AC-coupled packs)
   battery_standby_w: 0, // optional continuous battery/hybrid inverter standby draw in W (0..250; e.g. 30-80 W = ~260-700 kWh/yr)
   dispatch_mode: "heuristic", // 'heuristic' (fast ~3 ms daily rules) | 'optimal' (rolling 14:00 day-ahead DP optimizer with causal 7-day load & solar forecast)
   battery_location: "indoor", // 'indoor' (conditioned ~20°C) | 'garage' (unheated garage/shed) | 'outdoor' (exterior wall/enclosure)
@@ -60,6 +61,7 @@ export const DEFAULTS = {
   night_to: 7, // daynight: first day hour
   tou_schedule: null, // tou: preset key in TOU_PRESETS or array of { from, to, import, export?, days?: 'all'|'weekday'|'weekend'|'saturday'|'sunday', season?: 'all'|'winter'|'summer' }; half hours as 17.5
   spot_prices: null, // dynamic: 8760 hourly OR 35040 quarter-hourly day-ahead prices (per kWh) for the chosen country
+  spot_prices_dst: false, // false (default): spot_prices are fixed standard time (like bundled data/prices/*.json) and shift +1 h on DST days when dst=true; set true if spot_prices are already in local DST wall-clock time
   spot_mode: "shifted", // 'shifted' (shift spot_prices average to import_price/export_price) | 'direct' (raw wholesale + VAT + energy_tax + markups)
   spot_vat_pct: 0, // direct dynamic mode: VAT % added to wholesale spot_prices on grid import (e.g. 21 in NL/BE, 19 in DE)
   spot_export_vat_pct: 0, // direct dynamic mode: optional VAT % on grid export (0 when residential feed-in is paid excl. VAT)
@@ -386,6 +388,22 @@ export function stepPrices(input) {
   if (input.tariff === "dynamic" && input.spot_prices && input.spot_prices.length >= DAYS * 24) {
     const spot = input.spot_prices;
     const isQuarterHour = spot.length >= n;
+    const shiftSpotDst = input.dst !== false && !input.spot_prices_dst;
+    const hemi = input.hemisphere || "north";
+    const aligned = new Float64Array(n);
+    for (let d = 0; d < DAYS; d++) {
+      const dstBack = shiftSpotDst && isDstDay(d, hemi);
+      const base = d * STEPS_PER_DAY;
+      for (let s = 0; s < STEPS_PER_DAY; s++) {
+        const i = base + s;
+        if (isQuarterHour) {
+          aligned[i] = spot[dstBack ? Math.max(0, i - 4) : i];
+        } else {
+          const h = i >> 2;
+          aligned[i] = spot[dstBack ? Math.max(0, h - 1) : h];
+        }
+      }
+    }
     const imp = new Float64Array(n), exp = new Float64Array(n);
     if (input.spot_mode === "direct") {
       const vatImp = 1 + Math.max(0, Number(input.spot_vat_pct) || 0) / 100;
@@ -394,19 +412,18 @@ export function stepPrices(input) {
       const impM = Number(input.import_markup) || 0;
       const expM = Number(input.export_markup) || 0;
       for (let i = 0; i < n; i++) {
-        const p = isQuarterHour ? spot[i] : spot[Math.floor(i / 4)];
+        const p = aligned[i];
         imp[i] = p * vatImp + eTax + impM;
         exp[i] = p * vatExp - expM - fee;
       }
       return { imp, exp };
     }
-    const len = isQuarterHour ? n : DAYS * 24;
     let sum = 0;
-    for (let h = 0; h < len; h++) sum += spot[h];
-    const avg = sum / len;
+    for (let i = 0; i < n; i++) sum += aligned[i];
+    const avg = sum / n;
     const addImp = input.import_price - avg, addExp = input.export_price - fee - avg;
     for (let i = 0; i < n; i++) {
-      const p = isQuarterHour ? spot[i] : spot[Math.floor(i / 4)];
+      const p = aligned[i];
       imp[i] = p + addImp;
       exp[i] = p + addExp;
     }
@@ -616,10 +633,10 @@ export function batteryClimate(raw = {}, batteryKwh = null) {
   };
 }
 
-function simulateBlackoutSurvival(sun, batteryKwh, startSocKwh, startDay, hours, essentialKw, maxStepKwh) {
+function simulateBlackoutSurvival(sun, batteryKwh, startSocKwh, startDay, hours, essentialKw, maxStepKwh, roundTrip = BATTERY.roundTrip) {
   const totalSteps = Math.max(1, Math.round(hours * 4));
   if (!(batteryKwh > 0) || !(essentialKw > 0)) return 0;
-  const eff = Math.sqrt(BATTERY.roundTrip);
+  const eff = Math.sqrt(Math.max(0.6, Math.min(0.98, roundTrip)));
   let soc = Math.max(0, Math.min(batteryKwh, startSocKwh));
   const stepLoad = essentialKw * STEP_H;
   const n = DAYS * STEPS_PER_DAY;
@@ -1365,7 +1382,10 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
   const maxExportStep = opts && opts.maxExportKw != null && opts.maxExportKw !== "" && Number.isFinite(Number(opts.maxExportKw)) && Number(opts.maxExportKw) >= 0
     ? Number(opts.maxExportKw) * STEP_H
     : Infinity;
-  const eff = Math.sqrt(BATTERY.roundTrip);
+  const batRoundTrip = opts && opts.roundTrip != null && Number.isFinite(Number(opts.roundTrip))
+    ? Math.max(0.6, Math.min(0.98, Number(opts.roundTrip)))
+    : BATTERY.roundTrip;
+  const eff = Math.sqrt(batRoundTrip);
   const v2hCap = opts && opts.v2hKwh > 0 ? Number(opts.v2hKwh) : 0;
   const v2hMaxStep = v2hCap > 0 ? Math.max(1.4, Math.min(22, Number(opts.v2hPowerKw) || 7.4)) * STEP_H : 0;
   const v2hSchedule = (opts && opts.v2hSchedule) || "workdays";
@@ -1476,7 +1496,7 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
         if (maxSellEff > peakVal) peakVal = maxSellEff;
         highExp = Math.max(q85Exp, maxExp - 0.25 * (maxExp - dayMinExp));
       }
-      const rt = cap > 0 ? BATTERY.roundTrip : V2H_ROUND_TRIP;
+      const rt = cap > 0 ? batRoundTrip : V2H_ROUND_TRIP;
       arbitrage = peakVal * rt - min > margin;
       low = arbitrage
         ? Math.min(min + 0.25 * (max - min), q25, peakVal * rt - margin)
@@ -1862,8 +1882,8 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
       const spareSoc = Math.max(0, soc - keepSoc);
       if (remPower > 0 && spareSoc > 1e-9) {
         const gridSoc = Math.max(0, (soc - normalMinSoc) - solarSoc);
-        const canSellGrid = gridSoc > 1e-9 && (prices.exp[i] + taxRefund) * BATTERY.roundTrip - dayMinImp > margin;
-        const canSellSolar = solarSoc > 1e-9 && prices.exp[i] * BATTERY.roundTrip - Math.max(0, dayMinExp) > margin;
+        const canSellGrid = gridSoc > 1e-9 && (prices.exp[i] + taxRefund) * batRoundTrip - dayMinImp > margin;
+        const canSellSolar = solarSoc > 1e-9 && prices.exp[i] * batRoundTrip - Math.max(0, dayMinExp) > margin;
         const sellableSoc = (canSellGrid ? gridSoc : 0) + (canSellSolar ? solarSoc : 0);
         const exportRoom = maxExportStep < Infinity ? Math.max(0, maxExportStep - surplus) : Infinity;
         const takeSoc = Math.min(spareSoc, sellableSoc, remPower / eff, exportRoom / eff);
@@ -1989,6 +2009,10 @@ export function simulate(raw) {
   const batteryMinSocPct = input.battery_min_soc_pct != null && Number.isFinite(Number(input.battery_min_soc_pct))
     ? Math.max(0, Math.min(20, Number(input.battery_min_soc_pct)))
     : BATTERY.minSocPct;
+  const batteryRoundTripPct = input.battery_round_trip_pct != null && Number.isFinite(Number(input.battery_round_trip_pct))
+    ? Math.max(60, Math.min(98, Number(input.battery_round_trip_pct)))
+    : Math.round(BATTERY.roundTrip * 100);
+  const batRoundTrip = batteryRoundTripPct / 100;
   const batteryStandbyW = Math.max(0, Math.min(250, Number(input.battery_standby_w) || 0));
   const dispatchMode = input.dispatch_mode === "optimal" ? "optimal" : "heuristic";
   const backupReservePct = Math.max(0, Math.min(100, Number(input.backup_reserve_pct) || 0));
@@ -2031,7 +2055,7 @@ export function simulate(raw) {
       const batFloorPct = Math.max(batteryMinSocPct, backupReservePct);
       const storUsable = batKwh * (1 - batFloorPct / 100) + carKwh;
       // Sustainable peak shave over a multi-hour evening/EV peak (power AND energy limited).
-      const shaveKw = Math.min(storPower * 0.85, (storUsable * Math.sqrt(BATTERY.roundTrip)) / 5.0);
+      const shaveKw = Math.min(storPower * 0.85, (storUsable * Math.sqrt(batRoundTrip)) / 5.0);
       autoPeakCap = Math.max(minPeakKw, pvPeaks.avgPeakKw - shaveKw);
     }
     if (gridLimitKw > 0 && (batKwh > 0 || carKwh > 0)) {
@@ -2042,7 +2066,7 @@ export function simulate(raw) {
 
   const makeOpts = (batKwh, carKwh) => {
     const peakTargetKw = resolvePeakTarget(batKwh, carKwh);
-    const hasCustom = !!(prices || peakTargetKw > 0 || carKwh > 0 || (batKwh > 0 && (batteryMaxKw > 0 || backupReservePct > 0 || batteryMinSocPct !== BATTERY.minSocPct || dispatchMode === "optimal")) || curtailNeg || maxExportKw !== null || useOutageInCost);
+    const hasCustom = !!(prices || peakTargetKw > 0 || carKwh > 0 || (batKwh > 0 && (batteryMaxKw > 0 || backupReservePct > 0 || batteryMinSocPct !== BATTERY.minSocPct || batteryRoundTripPct !== Math.round(BATTERY.roundTrip * 100) || dispatchMode === "optimal")) || curtailNeg || maxExportKw !== null || useOutageInCost);
     if (!hasCustom) return null;
     const excessKw = peakTargetKw > 0 ? Math.max(0, pvPeaks.avgPeakKw - peakTargetKw) : 0;
     return {
@@ -2057,6 +2081,7 @@ export function simulate(raw) {
       v2hSchedule,
       batteryMaxKw,
       minSocPct: batteryMinSocPct,
+      roundTrip: batRoundTrip,
       dispatchMode,
       backupReservePct: batKwh > 0 ? backupReservePct : 0,
       outageMask: useOutageInCost ? outageMask : null,
@@ -2120,7 +2145,7 @@ export function simulate(raw) {
   const savingTotal = costBase - costPvBat;
 
   const pct = (a, b) => (b > 0 ? Math.round((a / b) * 100) : 0);
-  const eff = Math.sqrt(BATTERY.roundTrip);
+  const eff = Math.sqrt(batRoundTrip);
   const solarSelfUsedPreLoss =
     pvBat.direct +
     Math.max(0, pvBat.charged - pvBat.gridCharged - pvBat.solarToGridExport / eff) +
@@ -2158,9 +2183,9 @@ export function simulate(raw) {
   const maxStepKwh = batPowerKw * STEP_H;
   const summerDay = input.hemisphere === "south" ? 355 : 172;
   const winterDay = input.hemisphere === "south" ? 197 : 15;
-  const summerSurvivedHours = simulateBlackoutSurvival(sun, batteryKwh, batteryKwh, summerDay, blackoutHours, essentialLoadKw, maxStepKwh);
-  const winterSurvivedHours = simulateBlackoutSurvival(sun, batteryKwh, batteryKwh, winterDay, blackoutHours, essentialLoadKw, maxStepKwh);
-  const winterReserveSurvivedHours = simulateBlackoutSurvival(sun, batteryKwh, reserveKwh, winterDay, blackoutHours, essentialLoadKw, maxStepKwh);
+  const summerSurvivedHours = simulateBlackoutSurvival(sun, batteryKwh, batteryKwh, summerDay, blackoutHours, essentialLoadKw, maxStepKwh, batRoundTrip);
+  const winterSurvivedHours = simulateBlackoutSurvival(sun, batteryKwh, batteryKwh, winterDay, blackoutHours, essentialLoadKw, maxStepKwh, batRoundTrip);
+  const winterReserveSurvivedHours = simulateBlackoutSurvival(sun, batteryKwh, reserveKwh, winterDay, blackoutHours, essentialLoadKw, maxStepKwh, batRoundTrip);
   const climateFade = climate.location === "indoor" ? VERDICT.fade : climate.effectiveDegradationPct / 100;
   const lifetimeEnergyCredit = batteryKwh > 0
     ? lifetimeValue(Math.max(0, savingBat), 0, VERDICT.years, spreadYrs > 0 ? batSubsidy / spreadYrs : 0, spreadYrs, climateFade)
@@ -2255,6 +2280,7 @@ export function simulate(raw) {
       curtailed: pvBat.curtailed,
       standbyKwh,
       minSocPct: batteryMinSocPct,
+      roundTripPct: batteryRoundTripPct,
       dispatchMode,
       cycles: Math.round(pvBat.cycles),
       selfConsumptionPct: pct(solarSelfUsedPreLoss, pvBat.produced),

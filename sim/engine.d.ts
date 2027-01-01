@@ -84,6 +84,7 @@ export interface SimulationInput {
   battery_kwh?: number;
   battery_max_kw?: number;
   battery_min_soc_pct?: number;
+  battery_round_trip_pct?: number;
   battery_standby_w?: number;
   dispatch_mode?: DispatchMode;
   battery_location?: BatteryLocation;
@@ -109,6 +110,7 @@ export interface SimulationInput {
   tou_schedule?: TouPresetName | TouWindow[] | null;
   tou_holidays?: number[] | null;
   spot_prices?: ArrayLike<number> | null;
+  spot_prices_dst?: boolean;
   spot_mode?: SpotPricingMode;
   spot_vat_pct?: number;
   spot_export_vat_pct?: number;
@@ -172,6 +174,7 @@ export interface ResolvedSimulationInput {
   battery_kwh: number;
   battery_max_kw: number;
   battery_min_soc_pct: number;
+  battery_round_trip_pct: number;
   battery_standby_w: number;
   dispatch_mode: DispatchMode;
   battery_location: BatteryLocation;
@@ -196,6 +199,7 @@ export interface ResolvedSimulationInput {
   night_to: number;
   tou_schedule: TouPresetName | TouWindow[] | null;
   spot_prices: ArrayLike<number> | null;
+  spot_prices_dst: boolean;
   spot_mode: SpotPricingMode;
   spot_vat_pct: number;
   spot_export_vat_pct: number;
@@ -411,6 +415,7 @@ export interface SimulationResult {
     curtailed: number;
     standbyKwh: number;
     minSocPct: number;
+    roundTripPct: number;
     dispatchMode: DispatchMode;
     cycles: number;
     selfConsumptionPct: number;
@@ -478,6 +483,9 @@ export interface DispatchOptions {
   v2hPowerKw?: number;
   v2hSchedule?: V2hSchedule;
   batteryMaxKw?: number;
+  minSocPct?: number;
+  roundTrip?: number;
+  dispatchMode?: DispatchMode;
   backupReservePct?: number;
   outageMask?: ArrayLike<number> | null;
   curtailNegative?: boolean;
