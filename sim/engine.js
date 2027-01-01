@@ -37,7 +37,7 @@ export const DEFAULTS = {
   battery_max_kw: 0, // optional max battery charge/discharge power in kW (0 = auto 0.5C; e.g. 0.8 for an 800 W plug-in battery; up to 100 kW)
   battery_min_soc_pct: 10, // minimum state-of-charge floor in % (0..20; default 10% for gross datasheet kWh, set 0% if entering net usable kWh)
   battery_standby_w: 0, // optional continuous battery/hybrid inverter standby draw in W (0..250; e.g. 30-80 W = ~260-700 kWh/yr)
-  dispatch_mode: "heuristic", // 'heuristic' (fast ~3 ms daily rules) | 'optimal' (rolling 14:00 day-ahead DP optimizer with 7-day load forecast)
+  dispatch_mode: "heuristic", // 'heuristic' (fast ~3 ms daily rules) | 'optimal' (rolling 14:00 day-ahead DP optimizer with causal 7-day load & solar forecast)
   battery_location: "indoor", // 'indoor' (conditioned ~20°C) | 'garage' (unheated garage/shed) | 'outdoor' (exterior wall/enclosure)
   curtail_negative: false, // curtail solar surplus to 0 kW during steps with negative effective export price
   max_export_kw: null, // optional grid export limit in kW (null = unlimited, 0 = zero-export, e.g. 5 for 5 kW cap)
@@ -1070,19 +1070,27 @@ export function buildYear(input, prices = null) {
 /**
  * Rolling 14:00 day-ahead Dynamic Programming (Bellman) planner for `dispatch_mode: "optimal"`.
  * Plans over `H` quarter-hour steps (up to 34 h: today 14:00..23:45 + tomorrow 00:00..23:45)
- * using published day-ahead prices, day-ahead solar forecast and trailing 7-day average load
- * (no future load cheating). Evaluates exact continuous piecewise-linear kinks plus grid kinks
- * so even small 15-min loads on large 20-100 kWh batteries suffer zero discretization loss.
- * Returns flat Float64Array `V` of size `(execSteps + 1) * (S + 1)` with minimum future cost.
+ * using published day-ahead prices plus strictly causal trailing 7-day average load AND solar
+ * forecasts (zero future-load or future-solar cheating). Evaluates exact continuous piecewise-
+ * linear kinks plus grid kinks so small 15-min loads on large 20-100 kWh batteries suffer zero
+ * discretization loss.
+ *
+ * When `taxRefund > 0 && allowGridExport`, runs a clean 2-pass pool separation:
+ *   Pass 1 (`V`): exact value-to-go WITHOUT tax refund (solar storage, home load, tax-free export),
+ *                 so stored solar is never overvalued by a refund it cannot receive.
+ *   Pass 2 (`Vgrid`): exact value-to-go for grid-originated kWh ONLY (charged strictly from grid
+ *                     within residual headroom left after forecast solar, eligible for `pExp + taxRefund`).
  */
-function planOptimalHorizon(load, sun, prices, startIdx, horizon, execSteps, span, maxStep, eff, allowGridExport, taxRefund, curtailNeg, maxExportStep, peakLimitStep, cycleWear) {
+function planOptimalHorizon(load, sun, prices, startIdx, horizon, execSteps, span, maxStep, eff, allowGridExport, taxRefund, curtailNeg, maxExportStep, peakLimitStep, cycleWear, initSolarSoc = 0) {
   const S = 20;
   const stride = S + 1;
   const stepKwh = span / S;
   const n = load.length;
   const H = Math.min(horizon, n - startIdx);
   const storeSteps = Math.min(execSteps + 1, H + 1);
-  const Vstore = new Float64Array(storeSteps * stride);
+  const needGridPass = allowGridExport && taxRefund > 0;
+  const baseStoreLen = needGridPass ? H + 1 : storeSteps;
+  const Vstore = new Float64Array(baseStoreLen * stride);
   let vNext = new Float64Array(stride);
   let vCurr = new Float64Array(stride);
 
@@ -1093,7 +1101,7 @@ function planOptimalHorizon(load, sun, prices, startIdx, horizon, execSteps, spa
   for (let idx = tailStart; idx < startIdx + H; idx++) { pSum += prices.imp[idx]; pCnt++; }
   const termVal = pCnt > 0 ? Math.max(0, (pSum / pCnt) * eff * 0.85) : 0;
   for (let s = 0; s <= S; s++) vNext[s] = -s * stepKwh * termVal;
-  if (H < storeSteps) Vstore.set(vNext, H * stride);
+  if (H < baseStoreLen) Vstore.set(vNext, H * stride);
 
   const interp = (arr, socKwh) => {
     const u = socKwh / stepKwh;
@@ -1104,33 +1112,42 @@ function planOptimalHorizon(load, sun, prices, startIdx, horizon, execSteps, spa
     return arr[lo] + (arr[lo + 1] - arr[lo]) * frac;
   };
 
-  // Precompute trailing 7-day average load forecast (strictly causal: days < today only).
+  // Precompute strictly causal trailing 7-day average load AND solar forecasts (days < startDay only).
   const fLoad = new Float64Array(H);
+  const fSun = new Float64Array(H);
   const startDay = Math.floor(startIdx / STEPS_PER_DAY);
   for (let k = 0; k < H; k++) {
     const stepInDay = (startIdx + k) % STEPS_PER_DAY;
     if (startDay === 0) {
       fLoad[k] = load[stepInDay];
+      fSun[k] = sun[stepInDay];
     } else {
-      let sum = 0, cnt = 0;
+      let sumL = 0, sumS = 0, cnt = 0;
       const fromD = Math.max(0, startDay - 7);
-      for (let d = fromD; d < startDay; d++) { sum += load[d * STEPS_PER_DAY + stepInDay]; cnt++; }
-      fLoad[k] = cnt > 0 ? sum / cnt : load[stepInDay];
+      for (let d = fromD; d < startDay; d++) {
+        const pIdx = d * STEPS_PER_DAY + stepInDay;
+        sumL += load[pIdx];
+        sumS += sun[pIdx];
+        cnt++;
+      }
+      fLoad[k] = cnt > 0 ? sumL / cnt : load[stepInDay];
+      fSun[k] = cnt > 0 ? sumS / cnt : sun[stepInDay];
     }
   }
 
   const maxDeltaStates = Math.min(S, Math.ceil((maxStep * eff) / stepKwh) + 1);
   const candBuf = new Float64Array(6 + 2 * maxDeltaStates + 1);
 
+  // ---- Pass 1: Baseline value-to-go WITHOUT tax refund (exact for solar + home load + tax-free export) ----
   for (let k = H - 1; k >= 0; k--) {
     const idx = startIdx + k;
-    const net = fLoad[k] - sun[idx];
+    const net = fLoad[k] - fSun[k];
     const def = net > 0 ? net : 0;
     const sur = net < 0 ? -net : 0;
     const pImp = prices.imp[idx];
     const rawExp = prices.exp[idx];
     const pExp = (curtailNeg && rawExp < 0) ? 0 : rawExp;
-    const pSell = pExp + taxRefund;
+    const pSell = pExp; // Never credit solar pool with energy-tax refund
     const maxChgSoc = maxStep * eff;
     const maxDisSoc = allowGridExport ? maxStep / eff : Math.min(maxStep, def) / eff;
     const gridHeadroom = peakLimitStep > 0 ? Math.max(0, peakLimitStep - def) : Infinity;
@@ -1191,9 +1208,139 @@ function planOptimalHorizon(load, sun, prices, startIdx, horizon, execSteps, spa
     const tmp = vNext;
     vNext = vCurr;
     vCurr = tmp;
-    if (k < storeSteps) Vstore.set(vNext, k * stride);
+    if (k < baseStoreLen) Vstore.set(vNext, k * stride);
   }
-  return { V: Vstore, S, stride, stepKwh };
+
+  if (!needGridPass) return { V: Vstore, Vgrid: null, S, stride, stepKwh };
+
+  // ---- Pass 2: Grid-originated arbitrage pool (strictly grid-charged kWh eligible for taxRefund) ----
+  // Forward-roll forecast solar occupancy under Pass 1 so grid-to-grid arbitrage never crowds out free solar.
+  const baseMv = (kNext, uSoc) => {
+    const off = kNext * stride;
+    const u = Math.max(0, Math.min(S - 1e-9, uSoc / stepKwh));
+    const lo = Math.floor(u);
+    return (Vstore[off + lo] - Vstore[off + lo + 1]) / stepKwh;
+  };
+  const remCap = new Float64Array(H + 1);
+  const remDef = new Float64Array(H);
+  const remExpCap = new Float64Array(H);
+  let sSol = Math.min(span, Math.max(0, initSolarSoc));
+  remCap[0] = Math.max(0, span - sSol);
+  for (let k = 0; k < H; k++) {
+    const idx = startIdx + k;
+    const net = fLoad[k] - fSun[k];
+    let def = net > 0 ? net : 0;
+    let sur = net < 0 ? -net : 0;
+    let chg = 0;
+    if (sur > 0 && sSol < span - 1e-9) {
+      const take = Math.min(sur, (span - sSol) / eff, maxStep);
+      sSol += take * eff;
+      sur -= take;
+      chg = take;
+    }
+    let dis = 0;
+    const pImp = prices.imp[idx];
+    const rawExp = prices.exp[idx];
+    const pExp = (curtailNeg && rawExp < 0) ? 0 : rawExp;
+    if (def > 0 && chg === 0 && sSol > 1e-9) {
+      const vh = baseMv(k + 1, Math.max(0, sSol - 1e-6));
+      if (pImp > vh / eff + cycleWear) {
+        const give = Math.min(def, sSol * eff, maxStep);
+        sSol = Math.max(0, sSol - give / eff);
+        def -= give;
+        dis += give;
+      }
+    }
+    if (chg === 0 && pExp > 0 && sSol > 1e-9 && dis < maxStep - 1e-9) {
+      const vh = baseMv(k + 1, Math.max(0, sSol - 1e-6));
+      if (pExp * eff > vh + cycleWear) {
+        const expRoom = maxExportStep < Infinity ? Math.max(0, maxExportStep - sur) : Infinity;
+        const give = Math.min(sSol * eff, maxStep - dis, expRoom);
+        sSol = Math.max(0, sSol - give / eff);
+        sur += give;
+      }
+    }
+    remCap[k + 1] = Math.max(0, span - sSol);
+    remDef[k] = def;
+    remExpCap[k] = maxExportStep < Infinity ? Math.max(0, maxExportStep - sur) : Infinity;
+  }
+
+  const VgridStore = new Float64Array(storeSteps * stride);
+  vNext.fill(0);
+  for (let s = 0; s <= S; s++) vNext[s] = -s * stepKwh * termVal;
+  if (H < storeSteps) VgridStore.set(vNext, H * stride);
+
+  for (let k = H - 1; k >= 0; k--) {
+    const idx = startIdx + k;
+    const def = remDef[k];
+    const pImp = prices.imp[idx];
+    const rawExp = prices.exp[idx];
+    const pExp = (curtailNeg && rawExp < 0) ? 0 : rawExp;
+    const pSellGrid = pExp + taxRefund;
+    const capNext = remCap[k + 1];
+    const expCap = remExpCap[k];
+    const gridHeadroom = peakLimitStep > 0 ? Math.max(0, peakLimitStep - def) : Infinity;
+    const maxChgSoc = Math.min(maxStep, gridHeadroom) * eff;
+    const maxDisSoc = maxStep / eff;
+
+    for (let s = 0; s <= S; s++) {
+      const soc0 = s * stepKwh;
+      // Strictly respect forecast solar headroom `capNext` (only exceed if physically unable to discharge faster).
+      const minReach = Math.max(0, soc0 - maxDisSoc);
+      const hiBound = Math.max(capNext, minReach);
+      let nc = 0;
+      const push = (v) => {
+        const c = v < minReach ? minReach : (v > hiBound ? hiBound : v);
+        candBuf[nc++] = c;
+      };
+      if (soc0 <= hiBound) push(soc0);
+      if (capNext > soc0 && maxChgSoc > 0) push(Math.min(capNext, soc0 + maxChgSoc));
+      if (def > 0) push(soc0 - Math.min(def, maxStep) / eff);
+      if (maxDisSoc > 0) push(minReach);
+      push(Math.max(minReach, Math.min(hiBound, capNext)));
+      const sMin = Math.max(0, s - maxDeltaStates);
+      const sMax = Math.min(S, s + maxDeltaStates);
+      for (let s2 = sMin; s2 <= sMax; s2++) {
+        const target = s2 * stepKwh;
+        const dSoc = target - soc0;
+        if (dSoc >= -maxDisSoc - 1e-9 && dSoc <= maxChgSoc + 1e-9 && target <= hiBound + 1e-9) {
+          push(target);
+        }
+      }
+
+      // Opportunity cost if gridSoc physically spills into forecast solar space (displaced solar dumped at pExp)
+      const crowdCost = Math.max(0, baseMv(k + 1, Math.max(0, span - 1e-6)) - pExp / eff);
+      let best = Infinity;
+      for (let c = 0; c < nc; c++) {
+        const soc1 = candBuf[c];
+        const dSoc = soc1 - soc0;
+        let stepCost;
+        if (dSoc >= 0) {
+          if (soc1 > capNext + 1e-9 && dSoc > 1e-9) continue;
+          const gridIn = dSoc / eff;
+          if (gridIn > maxStep + 1e-9 || gridIn > gridHeadroom + 1e-9) continue;
+          stepCost = (def + gridIn) * pImp + cycleWear * dSoc;
+        } else {
+          const outKwh = (-dSoc) * eff;
+          if (outKwh > maxStep + 1e-9) continue;
+          const toHome = Math.min(def, outKwh);
+          const toGrid = Math.min(expCap, outKwh - toHome);
+          const remD = def - toHome;
+          stepCost = remD * pImp - toGrid * pSellGrid + cycleWear * (-dSoc);
+        }
+        const spill = Math.max(0, soc1 - capNext);
+        const tot = stepCost + spill * crowdCost + interp(vNext, soc1);
+        if (tot < best) best = tot;
+      }
+      vCurr[s] = best;
+    }
+
+    const tmp = vNext;
+    vNext = vCurr;
+    vCurr = tmp;
+    if (k < storeSteps) VgridStore.set(vNext, k * stride);
+  }
+  return { V: Vstore, Vgrid: VgridStore, S, stride, stepKwh };
 }
 
 /**
@@ -1245,11 +1392,13 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
   let optPlanStart = 0;
 
   // Shadow marginal value (€/kWh stored inside battery) from DP value-to-go table at step offset `k+1`.
-  const marginalVal = (plan, nextK, usableSoc) => {
+  const marginalVal = (plan, nextK, usableSoc, useGrid = false) => {
+    const tbl = useGrid ? plan.Vgrid : plan.V;
+    if (!tbl) return 0;
     const off = nextK * plan.stride;
     const u = Math.max(0, Math.min(plan.S - 1e-9, usableSoc / plan.stepKwh));
     const lo = Math.floor(u);
-    const dv = plan.V[off + lo] - plan.V[off + lo + 1];
+    const dv = tbl[off + lo] - tbl[off + lo + 1];
     return dv / plan.stepKwh;
   };
 
@@ -1296,7 +1445,7 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
     if (useOptimal && (i === 0 || stepInDay === 56)) {
       const horizon = i === 0 ? 56 : 136; // initial 14h, then 34h (today 14:00..23:45 + tomorrow 00:00..23:45)
       const execSteps = i === 0 ? 56 : STEPS_PER_DAY;
-      optPlan = planOptimalHorizon(load, sun, prices, i, horizon, execSteps, optSpan, maxEnergyPerStep, eff, allowGridExport, taxRefund, curtailNeg, maxExportStep, peakLimitStep, optCycleWear);
+      optPlan = planOptimalHorizon(load, sun, prices, i, horizon, execSteps, optSpan, maxEnergyPerStep, eff, allowGridExport, taxRefund, curtailNeg, maxExportStep, peakLimitStep, optCycleWear, solarSoc);
       optPlanStart = i;
     }
     if (peakLimitStep > 0 && cap > 0 && stepInDay === 0) {
@@ -1505,12 +1654,20 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
       // Charge in slices along the DP marginal-value curve until buying from grid stops beating stored value.
       while (remPower > 1e-9 && soc < cap - 1e-9) {
         const uSoc = Math.max(0, soc - normalMinSoc);
-        const vHold = marginalVal(optPlan, nextK, uSoc);
+        const gridSoc = Math.max(0, uSoc - solarSoc);
+        const vSol = marginalVal(optPlan, nextK, uSoc);
+        const vGrd = optPlan.Vgrid ? marginalVal(optPlan, nextK, gridSoc, true) : 0;
+        const vHold = vGrd > vSol ? vGrd : vSol;
         if (pImp + optCycleWear >= vHold * eff) break;
         const binIdx = Math.min(optPlan.S - 1, Math.floor(uSoc / optPlan.stepKwh));
-        const binTop = normalMinSoc + (binIdx + 1) * optPlan.stepKwh;
-        const toBinTop = Math.max(1e-6, Math.min(cap, binTop) - soc);
-        const take = Math.min(toBinTop / eff, remPower);
+        const toBinTopSol = Math.max(1e-6, Math.min(cap, normalMinSoc + (binIdx + 1) * optPlan.stepKwh) - soc);
+        let toBinTop = toBinTopSol;
+        if (optPlan.Vgrid) {
+          const gIdx = Math.min(optPlan.S - 1, Math.floor(gridSoc / optPlan.stepKwh));
+          const toBinTopGrd = Math.max(1e-6, ((gIdx + 1) * optPlan.stepKwh) - gridSoc);
+          if (toBinTopGrd < toBinTop) toBinTop = toBinTopGrd;
+        }
+        const take = Math.min(toBinTop / eff, (cap - soc) / eff, remPower);
         if (take <= 1e-9) break;
         soc += take * eff;
         charged += take;
@@ -1608,7 +1765,11 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
       const pImp = prices.imp[i];
       while (deficit > 1e-9 && remPower > 1e-9 && soc > peakReserveSoc + 1e-9) {
         const uSoc = Math.max(0, soc - normalMinSoc);
-        const vHold = marginalVal(optPlan, nextK, Math.max(0, uSoc - 1e-6));
+        const solarFrac = uSoc > 0 ? Math.min(1, solarSoc / uSoc) : 0;
+        const gridSoc = Math.max(0, uSoc - solarSoc);
+        const vSol = marginalVal(optPlan, nextK, Math.max(0, uSoc - 1e-6));
+        const vGrd = optPlan.Vgrid ? Math.max(vSol, marginalVal(optPlan, nextK, Math.max(0, gridSoc - 1e-6), true)) : vSol;
+        const vHold = optPlan.Vgrid ? solarFrac * vSol + (1 - solarFrac) * vGrd : vSol;
         if (pImp <= vHold / eff + optCycleWear) break;
         const binIdx = Math.max(0, Math.ceil(uSoc / optPlan.stepKwh) - 1);
         const binBot = Math.max(peakReserveSoc, normalMinSoc + binIdx * optPlan.stepKwh);
@@ -1616,8 +1777,6 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
         const give = Math.min(deficit, maxDraw * eff, remPower);
         if (give <= 1e-9) break;
         const draw = give / eff;
-        const usable = soc - normalMinSoc;
-        const solarFrac = usable > 0 ? Math.min(1, solarSoc / usable) : 0;
         soc -= draw;
         solarSoc = Math.max(0, solarSoc - draw * solarFrac);
         discharged += give;
@@ -1666,15 +1825,22 @@ export function dispatch(load, sun, batteryKwh, prices = null, opts = null) {
       const pExp = prices.exp[i];
       while (remPower > 1e-9 && exportRoom > 1e-9 && soc > peakReserveSoc + 1e-9) {
         const uSoc = Math.max(0, soc - normalMinSoc);
-        const vHold = marginalVal(optPlan, nextK, Math.max(0, uSoc - 1e-6));
         const gridSoc = Math.max(0, uSoc - solarSoc);
-        const canSellGrid = gridSoc > 1e-9 && (pExp + taxRefund) * eff > vHold + optCycleWear;
-        const canSellSolar = solarSoc > 1e-9 && pExp * eff > vHold + optCycleWear;
+        const vSol = marginalVal(optPlan, nextK, Math.max(0, uSoc - 1e-6));
+        const vGrd = optPlan.Vgrid ? Math.max(vSol, marginalVal(optPlan, nextK, Math.max(0, gridSoc - 1e-6), true)) : vSol;
+        const canSellGrid = gridSoc > 1e-9 && (pExp + taxRefund) * eff > vGrd + optCycleWear;
+        const canSellSolar = solarSoc > 1e-9 && pExp * eff > vSol + optCycleWear;
         if (!canSellGrid && !canSellSolar) break;
         const binIdx = Math.max(0, Math.ceil(uSoc / optPlan.stepKwh) - 1);
         const binBot = Math.max(peakReserveSoc, normalMinSoc + binIdx * optPlan.stepKwh);
+        let maxSlice = Math.max(1e-6, soc - binBot);
+        if (optPlan.Vgrid && canSellGrid && gridSoc > 1e-9) {
+          const gIdx = Math.max(0, Math.ceil(gridSoc / optPlan.stepKwh) - 1);
+          const gSlice = Math.max(1e-6, gridSoc - gIdx * optPlan.stepKwh);
+          if (gSlice < maxSlice) maxSlice = gSlice;
+        }
         const sellableSoc = (canSellGrid ? gridSoc : 0) + (canSellSolar ? solarSoc : 0);
-        const takeSoc = Math.min(Math.max(1e-6, soc - binBot), sellableSoc, remPower / eff, exportRoom / eff);
+        const takeSoc = Math.min(maxSlice, sellableSoc, remPower / eff, exportRoom / eff);
         if (takeSoc <= 1e-9) break;
         const fromGridSoc = canSellGrid ? Math.min(takeSoc, gridSoc) : 0;
         const fromSolarSoc = Math.max(0, takeSoc - fromGridSoc);

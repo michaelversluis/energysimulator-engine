@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { DEFAULTS, simulate, buildYear, dispatch, sweepBattery, dayView, monthlyPeaks, buildOutageMask, isV2hPluggedIn, resolveLocalTemp, dailyOutdoorTemp, heatPumpCop, dailySolarCloud, isDstDay, solarShape, tiltSeasonFactor, compareOptions, compareTariffs, batteryClimate, projectLifetime, BATTERY, CURRENCIES, TOU_PRESETS, DAYS, STEPS_PER_DAY } from "./engine.js";
 
 const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg}: ${a} vs ${b}`);
@@ -1433,4 +1434,90 @@ test("dispatch_mode 'optimal' (rolling 14:00 day-ahead DP with 7-day load foreca
   // Strict energy balance on optimal dispatch too
   const pb = rOpt.series.pvBat;
   assert.ok(Math.min(...pb.socSeries) >= -1e-5 && Math.max(...pb.socSeries) <= 1 + 1e-5, "SoC stays strictly within [0, 1]");
+});
+
+test("dispatch_mode 'optimal' with tax_refund_on_export is strictly monotonic across PV sizes (2-pass solar/grid pool separation)", () => {
+  const nlPrices = JSON.parse(readFileSync(new URL("../data/prices/NL.json", import.meta.url), "utf8")).hourly;
+  for (const pv of [0, 4, 8, 12, 16]) {
+    const base = {
+      spot_prices: nlPrices,
+      pv_kwp: pv,
+      battery_kwh: 20,
+      battery_max_kw: 10,
+      battery_min_soc_pct: 0,
+      tariff: "dynamic",
+      spot_mode: "direct",
+      spot_vat_pct: 21,
+      spot_export_vat_pct: 0,
+      energy_tax: 0.111,
+      net_metering: "none",
+      battery_grid_export: true,
+      dispatch_mode: "optimal",
+    };
+    const rFalse = simulate({ ...base, tax_refund_on_export: false });
+    const rTrue = simulate({ ...base, tax_refund_on_export: true });
+    assert.ok(
+      rTrue.battery.cost <= rFalse.battery.cost + 1e-6,
+      `pv=${pv} kWp: tax_refund_on_export must never raise annual cost (€${rTrue.battery.cost.toFixed(1)} vs €${rFalse.battery.cost.toFixed(1)})`
+    );
+    assert.ok(
+      rTrue.battery.saving >= rFalse.battery.saving - 1e-6,
+      `pv=${pv} kWp: tax_refund_on_export must never lower battery saving (€${rTrue.battery.saving.toFixed(1)} vs €${rFalse.battery.saving.toFixed(1)})`
+    );
+    if (pv === 8) {
+      // Must also beat naive taxRefund=0 planning (where refund is only credited post-hoc)
+      const naiveCost = rFalse.battery.cost - rFalse.battery.gridToGridExport * 0.111;
+      assert.ok(
+        rTrue.battery.cost < naiveCost - 20,
+        `pv=8 kWp: 2-pass DP (€${rTrue.battery.cost.toFixed(1)}) should beat naive planner-0 (€${naiveCost.toFixed(1)}) by >€20/yr`
+      );
+      assert.ok(rTrue.battery.taxRefunded > 100, `pv=8 kWp: captures meaningful tax refund (€${rTrue.battery.taxRefunded.toFixed(1)})`);
+      assert.ok(rTrue.battery.cycles > rFalse.battery.cycles, `pv=8 kWp: does not strand solar or collapse cycles (${rTrue.battery.cycles.toFixed(0)} vs ${rFalse.battery.cycles.toFixed(0)})`);
+    }
+  }
+});
+
+test("dispatch_mode 'optimal' load and solar forecasts are strictly causal (zero future-day leakage)", () => {
+  const nlPrices = JSON.parse(readFileSync(new URL("../data/prices/NL.json", import.meta.url), "utf8")).hourly;
+  const priceInput = {
+    tariff: "dynamic",
+    spot_prices: nlPrices,
+    spot_mode: "direct",
+    spot_vat_pct: 21,
+    spot_export_vat_pct: 0,
+    energy_tax: 0.111,
+  };
+  const prices = stepPrices(priceInput);
+  const { load, sun } = buildYear({ consumption_kwh: 4500, pv_kwp: 8, yield_kwh_per_kwp: 1000 });
+
+  // Perturb Day 100 solar (0 vs 10x) AND Day 100 load (0.1x vs 5x); Days 0..99 must remain bit-for-bit identical
+  const sunZero = Float64Array.from(sun);
+  const sunHuge = Float64Array.from(sun);
+  const loadLow = Float64Array.from(load);
+  const loadHigh = Float64Array.from(load);
+  const day100 = 100 * STEPS_PER_DAY;
+  for (let s = 0; s < STEPS_PER_DAY; s++) {
+    sunZero[day100 + s] = 0;
+    sunHuge[day100 + s] = sun[day100 + s] * 10 + 1.5;
+    loadLow[day100 + s] = load[day100 + s] * 0.1;
+    loadHigh[day100 + s] = load[day100 + s] * 5 + 0.5;
+  }
+
+  for (const taxRefundOnExport of [false, true]) {
+    const opts = {
+      dispatchMode: "optimal",
+      minSocPct: 0,
+      batteryMaxKw: 10,
+      gridExport: true,
+      energyTax: 0.111,
+      taxRefundOnExport,
+    };
+    const rA = dispatch(loadLow, sunZero, 20, prices, opts);
+    const rB = dispatch(loadHigh, sunHuge, 20, prices, opts);
+    for (let i = 0; i < day100; i++) {
+      assert.equal(rA.socSeries[i], rB.socSeries[i], `taxRefund=${taxRefundOnExport} step ${i} SoC leaked future day 100`);
+      assert.equal(rA.importSeries[i], rB.importSeries[i], `taxRefund=${taxRefundOnExport} step ${i} import leaked future day 100`);
+      assert.equal(rA.exportSeries[i], rB.exportSeries[i], `taxRefund=${taxRefundOnExport} step ${i} export leaked future day 100`);
+    }
+  }
 });
